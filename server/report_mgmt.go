@@ -122,7 +122,7 @@ func (s *Server) seedDemoReportTemplate() {
 			CompanyNameEn: "Example Security Team",
 			Personnel:     pj,
 			CVSSVersion:   "3.1",
-			Locale:        "zh-CN",
+			Locale:        "en-US",
 		})
 	}
 	_ = os.MkdirAll(s.dataDir, 0o755)
