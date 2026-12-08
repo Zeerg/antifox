@@ -39,6 +39,16 @@ HIT_RED = RGBColor(0xC0, 0x39, 0x2B)       # checklist "fail"
 BODY_FONT = "宋体"
 UI_FONT = "微软雅黑"
 CODE_FONT = "Consolas"
+# English reports render Latin text in Latin fonts and keep the CJK fonts only
+# as the East Asian font, for Chinese text quoted from targets. Chinese reports
+# use the CJK fonts for every script. Set per build by use_locale_fonts().
+LATIN_FONTS_EN = {BODY_FONT: "Cambria", UI_FONT: "Calibri"}
+_latin_fonts = {}
+
+
+def use_locale_fonts(locale):
+    global _latin_fonts
+    _latin_fonts = LATIN_FONTS_EN if locale == "en-US" else {}
 
 # ---------------------------------------------------------------------------
 # Localized labels
@@ -209,10 +219,11 @@ def set_cn_font(run, font=UI_FONT, size_pt=None, bold=None, color=None):
     if rFonts is None:
         rFonts = OxmlElement('w:rFonts')
         rPr.insert(0, rFonts)
-    rFonts.set(qn('w:ascii'), font)
-    rFonts.set(qn('w:hAnsi'), font)
+    latin = _latin_fonts.get(font, font)
+    rFonts.set(qn('w:ascii'), latin)
+    rFonts.set(qn('w:hAnsi'), latin)
     rFonts.set(qn('w:eastAsia'), font)
-    rFonts.set(qn('w:cs'), font)
+    rFonts.set(qn('w:cs'), latin)
     if size_pt is not None:
         run.font.size = Pt(size_pt)
     if bold is not None:
@@ -224,12 +235,12 @@ def set_cn_font(run, font=UI_FONT, size_pt=None, bold=None, color=None):
 def configure_styles(doc):
     """Style the built-in Normal + Heading 1/2/3 to match the delivery template."""
     normal = doc.styles['Normal']
-    normal.font.name = BODY_FONT
+    normal.font.name = _latin_fonts.get(BODY_FONT, BODY_FONT)
     normal.font.size = Pt(10.5)
     normal._element.rPr.rFonts.set(qn('w:eastAsia'), BODY_FONT)
     for lvl, sz in [(1, 16), (2, 14), (3, 12)]:
         st = doc.styles[f'Heading {lvl}']
-        st.font.name = UI_FONT
+        st.font.name = _latin_fonts.get(UI_FONT, UI_FONT)
         st.font.size = Pt(sz)
         st.font.bold = True
         st.font.color.rgb = TITLE_BLUE
@@ -855,6 +866,7 @@ def build(data, output_path):
     sec.bottom_margin = Cm(2.54)
     sec.left_margin = Cm(2.8)
     sec.right_margin = Cm(2.8)
+    use_locale_fonts(meta.get('locale'))
     configure_styles(doc)
     setup_header(doc, meta)
     setup_footer(doc, meta)
