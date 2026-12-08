@@ -250,7 +250,7 @@ spec:
 ```bash
 # Install Falco
 helm repo add falcosecurity https://falcosecurity.github.io/charts
-helm install falco falcosecurity/falco
+helm install falco falcosecurity/falco --version 9.2.2
 
 # Check rules
 falco -r /etc/falco/rules.d/
