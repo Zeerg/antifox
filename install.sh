@@ -91,6 +91,10 @@ JSON
 
   # go toolchain check
   command -v go >/dev/null 2>&1 || die "Go not found, install Go (>=1.26) first: https://go.dev/dl/"
+  # Build with exactly the toolchain go.mod pins; go downloads it (checksum-
+  # verified) when the local go is a different version.
+  GOTOOLCHAIN="$(sed -n 's/^toolchain //p' go.mod)"
+  export GOTOOLCHAIN
   ok "Go: $(go version)"
 
   # The embedded frontend needs node to produce the static export
