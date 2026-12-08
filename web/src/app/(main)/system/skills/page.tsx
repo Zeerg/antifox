@@ -15,6 +15,7 @@ import {
   UploadIcon,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import i18n from "@/i18n/config";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -727,7 +728,7 @@ export default function SkillsPage() {
                       </Badge>
                     </div>
                     <div className="text-muted-foreground mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px]">
-                      <span>{t("skills.stats.lastAt")}: {st.last_at ? new Date(st.last_at).toLocaleString() : "—"}</span>
+                      <span>{t("skills.stats.lastAt")}: {st.last_at ? new Date(st.last_at).toLocaleString(i18n.language) : "—"}</span>
                     </div>
                     {Object.keys(st.by_agent).length > 0 && (
                       <div className="mt-1.5 flex flex-wrap gap-1">
