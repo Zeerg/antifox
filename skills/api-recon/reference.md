@@ -301,7 +301,7 @@ When the server progressively validates the session (signed cookies that can't b
 3. **Phase 1b**: path anchor-window expansion + binding layers → `param_candidates.json` (section J)
 4. Reverse A1/A2/A3 → write a site-specific `config.json`
 5. **Read and adapt** `runtime_harvest.js` / `preload.js` before running
-6. `runtimeMode=depth`: `npm install` → run the adapted harvest script
+6. `runtimeMode=depth`: `npm ci` (with the copied `package.json` + `package-lock.json`) → run the adapted harvest script
 7. `runtimeMode=coverage/both`: document-start inject the adapted preload → browser MCP dynamic enumeration + **parameter trigger matrix**
 8. Modules don't render → **section I tree restoration** → patch stubs → re-run
 9. Multi-sample param diff + error inference → `params_merged.json`

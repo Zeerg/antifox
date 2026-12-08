@@ -86,7 +86,7 @@ All must hold before claiming recon complete:
 | Gate | When | Reference script → OUTDIR copy | Common required edits |
 |---|---|---|---|
 | **A (static)** | After Phase 0, before the **first** harvest/spider run | `harvest_static.py` / `spider_mpa.py` | **Most sites run fine with default regexes**; only on manifest/dialect mismatch change endpoint regexes, webpack/Vite `publicPath`, MPA exclude/cookie |
-| **B (runtime)** | After Phase 2, before depth/coverage | `runtime_harvest.js` / `preload.js` + `config.json` | Cookie/localStorage keys, neutralize success values, stubs, login regex, api prefix, hash/history |
+| **B (runtime)** | After Phase 2, before depth/coverage | `runtime_harvest.js` / `preload.js` + `config.json` (+ `package.json` / `package-lock.json` for depth) | Cookie/localStorage keys, neutralize success values, stubs, login regex, api prefix, hash/history |
 
 **Mandatory SPA order** (not reorderable; phase numbers beat "explore first, script later"):
 
@@ -296,7 +296,7 @@ Set `"runtimeMode": "depth" | "coverage" | "both"` in `config.json` (template in
 Verify: `window.__API_RECON_PRELOAD__` exists; business paths don't bounce to `/login`.
 
 ```bash
-cd recon && npm install
+cd recon && npm ci   # needs package.json + package-lock.json copied from scripts/
 node runtime_harvest.js config.json
 ```
 

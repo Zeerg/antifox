@@ -40,9 +40,10 @@ RUN case "$TARGETARCH" in \
 # box in the container. Note: the previous layer removed the apt lists, and
 # `--with-deps` needs apt to install Chromium's system dependencies, so this
 # layer rebuilds them with apt-get update first — otherwise `playwright install`
-# fails with exit 100.
+# fails with exit 100. Keep @playwright/mcp at the version db/db.go seeds
+# (browserMCPPackage) so the browser MCP's npx runs this preinstalled copy.
 RUN apt-get update \
-    && npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@latest \
+    && npm install -g @playwright/mcp@0.0.86 @playwright/cli@0.1.25 playwright@1.65.2 \
     && playwright-cli --help \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
