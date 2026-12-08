@@ -19,7 +19,14 @@ ensure_docker(){
   case "$(uname -s)" in
     Linux)
       if [ "$(ask 'Install Docker automatically? (y/n)' y)" = y ]; then
-        curl -fsSL https://get.docker.com | sh
+        # Docker's convenience script (what get.docker.com serves) at a fixed
+        # docker/docker-install commit, checked against its SHA-256 before it runs.
+        local script; script="$(mktemp)"
+        curl -fsSLo "$script" https://raw.githubusercontent.com/docker/docker-install/8ad27bd3ac871feabe62f1d926c4067800c1732f/install.sh
+        echo "77f623a9f23857ebc45a50e37696fc406e3a60bda4ef17399444f792ecf8895d  $script" | sha256sum -c - >/dev/null \
+          || die "Docker install script checksum mismatch"
+        sh "$script"
+        rm -f "$script"
         sudo usermod -aG docker "$USER" || true
         ok "Docker installed (group change takes effect after re-login for sudo-free docker)"
       else
