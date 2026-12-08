@@ -237,6 +237,7 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultInterceptRules(); err != nil {
 		return fmt.Errorf("seed intercept rules: %w", err)
 	}
+	d.backfillDemoReportTemplateEnglish()
 	d.backfillSeedTextEnglish()
 	d.migrateKnowledgeConfigToBuiltin()
 	d.ensureKnowledgeVectorSchema() // best-effort; degrades to keyword search if pgvector absent
