@@ -1,0 +1,6 @@
+# python-docx and its dependencies, pinned to exact versions. Used by
+# report_builder.py (.docx reports) and the knowledge base's .docx parser.
+#   pip install -r report/pybuilder/requirements.txt
+python-docx==1.2.0
+lxml==6.2.1
+typing_extensions==4.16.0

@@ -159,6 +159,16 @@ var builtinAgents = []builtinAgent{
 	{"pentest", "Pentest", "assistant", "Standalone pentest agent: single-handedly walks the whole chain recon → attack surface → deep exploitation → verification → wrap-up; plans, executes, and adversarially verifies on its own.", nil, true, intp(0)},
 }
 
+// npm packages the built-in stdio MCP servers run through npx, pinned to exact
+// versions. browserMCPPackage must match the @playwright/mcp version the
+// Dockerfile installs globally, so npx runs that copy instead of downloading.
+// server-filesystem 2.x declares Node.js >= 24; the image ships Node.js 20.
+const (
+	browserMCPPackage    = "@playwright/mcp@0.0.86"
+	filesystemMCPPackage = "@modelcontextprotocol/server-filesystem@1.0.0"
+	githubMCPPackage     = "@modelcontextprotocol/server-github@2025.4.8"
+)
+
 // seedBuiltins inserts the fixed built-in agents and their variable catalog (idempotent).
 func (d *DB) seedBuiltins() error {
 	for _, a := range builtinAgents {
@@ -203,7 +213,7 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
 VALUES ('browser', 'stdio', 'npx', $1, '{}', true)
 ON CONFLICT (name) DO NOTHING`,
-		`["@playwright/mcp","--headless"]`); err != nil {
+		`["`+browserMCPPackage+`","--headless"]`); err != nil {
 		return fmt.Errorf("seed browser mcp: %w", err)
 	}
 	// filesystem: read/write files during pentest (payloads, output, configs).
@@ -211,7 +221,7 @@ ON CONFLICT (name) DO NOTHING`,
 INSERT INTO mcp_servers(name, transport, command, args, env, enabled, description)
 VALUES ('filesystem', 'stdio', 'npx', $1, '{}', true, 'Read and write the local filesystem — store payloads, script output, discovered config files, etc. during pentesting')
 ON CONFLICT (name) DO NOTHING`,
-		`["@modelcontextprotocol/server-filesystem","/tmp/antifox-fs"]`); err != nil {
+		`["`+filesystemMCPPackage+`","/tmp/antifox-fs"]`); err != nil {
 		return fmt.Errorf("seed filesystem mcp: %w", err)
 	}
 	// github: recon via GitHub API — search repos, find exposed secrets, analyze code.
@@ -222,7 +232,7 @@ ON CONFLICT (name) DO NOTHING`,
 INSERT INTO mcp_servers(name, transport, command, args, env, enabled, description)
 VALUES ('github', 'stdio', 'npx', $1, $2, false, 'GitHub repository recon — search public repos for leaked credentials, keys, or sensitive config, or analyze the target organization''s open-source code (requires a GITHUB_PERSONAL_ACCESS_TOKEN on the MCP page to enable)')
 ON CONFLICT (name) DO NOTHING`,
-		`["@modelcontextprotocol/server-github"]`, `{"GITHUB_PERSONAL_ACCESS_TOKEN":"<your-token>"}`); err != nil {
+		`["`+githubMCPPackage+`"]`, `{"GITHUB_PERSONAL_ACCESS_TOKEN":"<your-token>"}`); err != nil {
 		return fmt.Errorf("seed github mcp: %w", err)
 	}
 	if err := d.seedBuiltinMCPVisibility(); err != nil {
@@ -238,6 +248,7 @@ ON CONFLICT (name) DO NOTHING`,
 		return fmt.Errorf("seed intercept rules: %w", err)
 	}
 	d.backfillSeedTextEnglish()
+	d.backfillMCPPackagePins()
 	d.migrateKnowledgeConfigToBuiltin()
 	d.ensureKnowledgeVectorSchema() // best-effort; degrades to keyword search if pgvector absent
 	return nil
@@ -575,6 +586,26 @@ func (d *DB) backfillSeedTextEnglish() {
 		`GitHub repository recon — search public repos for leaked credentials, keys, or sensitive config, or analyze the target organization's open-source code (requires a GITHUB_PERSONAL_ACCESS_TOKEN on the MCP page to enable)`)
 	d.Exec(`UPDATE rbac_users SET display_name='Administrator' WHERE username='admin' AND display_name='管理员'`) //nolint:errcheck
 	_ = d.SetSetting("seed_text_en_v1", "done")
+}
+
+// backfillMCPPackagePins pins the npx package of built-in MCP servers seeded
+// before the versions were pinned, ONCE (settings flag). It rewrites only the
+// first arg, and only while it is still the bare package name, so operator
+// edits and the args the manager adds (proxy flags, sandbox dir) are kept.
+func (d *DB) backfillMCPPackagePins() {
+	if v, _, _ := d.GetSetting("mcp_package_pins_v1"); v == "done" {
+		return
+	}
+	for name, pkg := range map[string]string{
+		"browser":    browserMCPPackage,
+		"filesystem": filesystemMCPPackage,
+		"github":     githubMCPPackage,
+	} {
+		bare := pkg[:strings.LastIndex(pkg, "@")]
+		d.Exec(`UPDATE mcp_servers SET args = jsonb_set(args, '{0}', to_jsonb($2::text))
+			WHERE name=$1 AND command='npx' AND args->>0 = $3`, name, pkg, bare) //nolint:errcheck
+	}
+	_ = d.SetSetting("mcp_package_pins_v1", "done")
 }
 
 // migrateKnowledgeConfigToBuiltin moves a still-on-the-old-default embedder

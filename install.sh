@@ -19,7 +19,14 @@ ensure_docker(){
   case "$(uname -s)" in
     Linux)
       if [ "$(ask 'Install Docker automatically? (y/n)' y)" = y ]; then
-        curl -fsSL https://get.docker.com | sh
+        # Docker's convenience script (what get.docker.com serves) at a fixed
+        # docker/docker-install commit, checked against its SHA-256 before it runs.
+        local script; script="$(mktemp)"
+        curl -fsSLo "$script" https://raw.githubusercontent.com/docker/docker-install/8ad27bd3ac871feabe62f1d926c4067800c1732f/install.sh
+        echo "77f623a9f23857ebc45a50e37696fc406e3a60bda4ef17399444f792ecf8895d  $script" | sha256sum -c - >/dev/null \
+          || die "Docker install script checksum mismatch"
+        sh "$script"
+        rm -f "$script"
         sudo usermod -aG docker "$USER" || true
         ok "Docker installed (group change takes effect after re-login for sudo-free docker)"
       else
@@ -63,7 +70,7 @@ install_local(){
       local pw; pw="$(ask 'Postgres password (Enter for random)' "$(rand)")"
       docker run -d --name antifox-pg -p 5432:5432 \
         -e POSTGRES_USER=antifox -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=antifox \
-        -v antifox-pg:/var/lib/postgresql/data postgres:16-alpine
+        -v antifox-pg:/var/lib/postgresql/data postgres:16-alpine@sha256:a0aa83bb6b608d6d3471e79745b6be0fd25f09d1ae6a2ad87bb4b0074816ffbf
       DB_HOST=127.0.0.1 DB_PORT=5432 DB_USER=antifox DB_PASS="$pw" DB_NAME=antifox DB_SSL=disable ;;
     *)
       DB_HOST="$(ask 'Database host' 127.0.0.1)"
@@ -91,6 +98,10 @@ JSON
 
   # go toolchain check
   command -v go >/dev/null 2>&1 || die "Go not found, install Go (>=1.26) first: https://go.dev/dl/"
+  # Build with exactly the toolchain go.mod pins; go downloads it (checksum-
+  # verified) when the local go is a different version.
+  GOTOOLCHAIN="$(sed -n 's/^toolchain //p' go.mod)"
+  export GOTOOLCHAIN
   ok "Go: $(go version)"
 
   # The embedded frontend needs node to produce the static export

@@ -191,7 +191,7 @@ String password = keyStore.getPassword("db_password");
 
 ```bash
 # Start SonarQube
-docker run -d -p 9000:9000 sonarqube
+docker run -d -p 9000:9000 sonarqube:26.12.0.136340-community@sha256:94ee8e7807f7eabc591eb00000a71d6d4e13327e631a3af0cd9b8abe2d3d6be6
 
 # Run a scan
 sonar-scanner \
@@ -204,7 +204,7 @@ sonar-scanner \
 
 ```bash
 # Install
-pip install semgrep
+pip install semgrep==1.188.0
 
 # Run a scan
 semgrep --config=auto .

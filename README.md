@@ -54,7 +54,7 @@ v2.0 is about one thing — **turning "can find it" into "can deliver it."** The
 
 ## Quick Start
 
-Requires **PostgreSQL**; exploration needs an **LLM** (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or configure it in the UI). Generating `.docx` reports needs `python3` + `python-docx` (bundled in the Docker image).
+Requires **PostgreSQL**; exploration needs an **LLM** (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or configure it in the UI). Generating `.docx` reports needs `python3` with the pinned packages in [`report/pybuilder/requirements.txt`](report/pybuilder/requirements.txt) (`pip install -r report/pybuilder/requirements.txt`; bundled in the Docker image).
 
 ### Option 1: One-command Docker deploy (recommended)
 
@@ -83,7 +83,7 @@ Open **http://localhost:8787**.
 The **full source is open** (AGPL-3.0). Requires Go 1.24+ / Node 20+ / PostgreSQL / Python 3 (report rendering):
 
 ```bash
-cd web && NEXT_EXPORT=1 npx next build && cd ..           # frontend static export
+cd web && npm ci && NEXT_EXPORT=1 npx next build && cd ..  # frontend static export (npm ci installs the locked versions)
 mkdir -p server/webui/dist && cp -r web/out/. server/webui/dist/   # embed the frontend (dist is a build artifact, untracked — create the dir first)
 CGO_ENABLED=0 go build -tags embedui -o antifox ./cmd/antifox
 ./antifox

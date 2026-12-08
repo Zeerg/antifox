@@ -232,7 +232,7 @@ docker run -it -p 8000:8000 opensecurity/mobsf
 
 ```bash
 # Install Frida
-pip install frida-tools
+pip install frida-tools==14.13.2 frida==17.31.1
 
 # Run a script
 frida -U -f com.example.app -l script.js
@@ -242,7 +242,7 @@ frida -U -f com.example.app -l script.js
 
 ```bash
 # Install Objection
-pip install objection
+pip install objection==1.12.5
 
 # Start Objection
 objection -g com.example.app explore
