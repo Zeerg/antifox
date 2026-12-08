@@ -17,14 +17,25 @@
 FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 ARG TARGETARCH
 # Usual tools: ripgrep / curl / vim, plus a set of standard recon utilities
-# (add/remove as needed). Node 20.x comes from NodeSource: bookworm's apt nodejs
-# is 18, and Playwright requires >= 20.
+# (add/remove as needed).
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip \
       dnsutils iputils-ping netcat-openbsd whois nmap \
-    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
+# Node.js comes from the official release tarball: bookworm's apt nodejs is 18,
+# and Playwright requires >= 20. The SHA-256 values are the ones nodejs.org
+# publishes in SHASUMS256.txt for this version; update them with NODE_VERSION.
+ARG NODE_VERSION=20.20.2
+RUN case "$TARGETARCH" in \
+      amd64) arch=x64   sha256=19e56f0825510207dd904f087fe52faa0a4eb6b2aab5f0ea7a33830d04888b8b ;; \
+      arm64) arch=arm64 sha256=47ef73d543ecf6eb19435f6c03a0ac4809b3bf0dd6b26c7c571efc2a6572a74d ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSLo /tmp/node.tar.gz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${arch}.tar.gz" \
+    && echo "${sha256}  /tmp/node.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/node.tar.gz -C /usr/local --strip-components=1 --no-same-owner \
+    && rm /tmp/node.tar.gz \
+    && node --version && npm --version
 # Preinstall Playwright MCP/CLI + Chromium so the browser MCP works out of the
 # box in the container. Note: the previous layer removed the apt lists, and
 # `--with-deps` needs apt to install Chromium's system dependencies, so this
