@@ -30,6 +30,7 @@ import {
   Target,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import i18n from "@/i18n/config";
 
 import { cn } from "@/lib/utils";
 import { Card, CardContent } from "@/components/ui/card";
@@ -449,7 +450,7 @@ function NodeDetailSheet({
                   <DetailRow label={t("taskDetail.graph.sheet.origin")}>
                     <span className="font-mono text-xs">{node.origin}</span>
                   </DetailRow>
-                  <DetailRow label={t("taskDetail.graph.sheet.time")}>{new Date(node.ts).toLocaleString("zh-CN")}</DetailRow>
+                  <DetailRow label={t("taskDetail.graph.sheet.time")}>{new Date(node.ts).toLocaleString(i18n.language)}</DetailRow>
                 </section>
 
                 <section className="border-t pt-3">

@@ -286,7 +286,7 @@ func (s *Server) findingEnrich(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	company := strings.TrimSpace(r.URL.Query().Get("company"))
-	locale := strings.TrimSpace(r.URL.Query().Get("locale")) // zh-CN (default) | zh-TW | en-US
+	locale := strings.TrimSpace(r.URL.Query().Get("locale")) // en-US (default) | zh-CN | zh-TW
 
 	s.enrichMu.Lock()
 	if j := s.enrichJobs[id]; j != nil && j.Status == "analyzing" {

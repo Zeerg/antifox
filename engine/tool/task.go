@@ -337,7 +337,7 @@ func (m *Manager) notifFor(t *Task) Notification {
 	case t.Status == TaskFailed:
 		sum = fmt.Sprintf("Task %q failed (exit %d). Read the output file with TaskOutput or Read.", short(t.Command), t.ExitCode)
 	default:
-		sum = fmt.Sprintf("Task %q %s。", short(t.Command), t.Status)
+		sum = fmt.Sprintf("Task %q %s.", short(t.Command), t.Status)
 	}
 	return Notification{TaskID: t.ID, Kind: t.Kind, Status: t.Status, OutputPath: t.OutputPath, Summary: sum}
 }

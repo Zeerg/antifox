@@ -217,3 +217,26 @@ func defStr(v, d string) string {
 	}
 	return v
 }
+
+// backfillDemoReportTemplateEnglish rewrites the demo report template seeded
+// by earlier versions (server/report_mgmt.go seedDemoReportTemplate) to the
+// current English seed, ONCE (settings flag). Two earlier seeds have locale
+// zh-CN: the Chinese one from before the codebase was translated to English,
+// and the English one the translation seeded until the locale was fixed. Only
+// a row whose name, company, personnel and locale all still match one of them
+// is rewritten, and only those four fields and updated_at change.
+func (d *DB) backfillDemoReportTemplateEnglish() {
+	if v, _, _ := d.GetSetting("report_demo_template_en_v1"); v == "done" {
+		return
+	}
+	d.Exec(`UPDATE report_templates
+SET name=$1, company_name=$2, personnel_json=$3::jsonb, locale='en-US', updated_at=now()
+WHERE locale='zh-CN' AND (
+	(name=$4 AND company_name=$5 AND personnel_json=$6::jsonb) OR
+	(name=$1 AND company_name=$2 AND personnel_json=$3::jsonb))`,
+		"Standard English deliverable (sample)", "Example Security Services Team",
+		`[{"name":"Alex Chen","role":"Project Lead / Security Engineer","contact":""},{"name":"Jordan Lee","role":"Red Team Assessment","contact":""}]`,
+		"标准中文交付（示例）", "示例安全服务团队",
+		`[{"name":"张三","role":"项目负责人 / 安全工程师","contact":""},{"name":"李四","role":"红队评估","contact":""}]`) //nolint:errcheck
+	_ = d.SetSetting("report_demo_template_en_v1", "done")
+}

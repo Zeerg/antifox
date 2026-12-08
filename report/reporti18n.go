@@ -13,15 +13,18 @@ import (
 )
 
 // normLocale canonicalizes a locale string to one of the three supported values.
+// Chinese values resolve as they always have; anything else, including an
+// empty value, falls back to en-US, the app default.
 func normLocale(l string) string {
-	switch strings.ToLower(strings.TrimSpace(l)) {
+	l = strings.ToLower(strings.TrimSpace(l))
+	switch l {
 	case "zh-tw", "zh_tw", "zh-hant", "tw", "hant":
 		return "zh-TW"
-	case "en", "en-us", "en_us", "en-gb":
-		return "en-US"
-	default:
+	}
+	if l == "cn" || l == "hans" || strings.HasPrefix(l, "zh") {
 		return "zh-CN"
 	}
+	return "en-US"
 }
 
 // pick returns the value for the given locale (cn / tw / en fallbacks).

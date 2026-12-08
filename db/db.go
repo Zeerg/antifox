@@ -247,6 +247,7 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultInterceptRules(); err != nil {
 		return fmt.Errorf("seed intercept rules: %w", err)
 	}
+	d.backfillDemoReportTemplateEnglish()
 	d.backfillSeedTextEnglish()
 	d.backfillMCPPackagePins()
 	d.migrateKnowledgeConfigToBuiltin()

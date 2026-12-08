@@ -4,6 +4,7 @@ import * as React from "react";
 import { toast } from "sonner";
 import { BarChart3Icon, HeartPulseIcon, PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import i18n from "@/i18n/config";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -599,7 +600,7 @@ export default function MCPPage() {
                       </Badge>
                     </div>
                     <div className="text-muted-foreground mt-1 text-[11px]">
-                      {st.last_at ? tr("mcp.statsLastAt", { t: new Date(st.last_at).toLocaleString() }) : "—"}
+                      {st.last_at ? tr("mcp.statsLastAt", { t: new Date(st.last_at).toLocaleString(i18n.language) }) : "—"}
                     </div>
                     {Object.keys(st.by_agent).length > 0 && (
                       <div className="mt-1.5 flex flex-wrap gap-1">

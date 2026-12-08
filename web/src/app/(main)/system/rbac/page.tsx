@@ -164,7 +164,7 @@ function MembersTab({
                     {u.is_builtin && <span title={t("rbac.member.builtin")}> 🛡️</span>}
                   </td>
                   <td className="text-muted-foreground">{u.display_name || "—"}</td>
-                  <td>{(u.role_ids ?? []).map(roleName).join("、") || "—"}</td>
+                  <td>{(u.role_ids ?? []).map(roleName).join(", ") || "—"}</td>
                   <td>
                     {u.enabled ? (
                       <Badge variant="outline" className="border-emerald-500/40 text-emerald-600 dark:text-emerald-400">{t("common.enabled")}</Badge>

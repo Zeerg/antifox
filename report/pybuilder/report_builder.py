@@ -39,6 +39,16 @@ HIT_RED = RGBColor(0xC0, 0x39, 0x2B)       # checklist "fail"
 BODY_FONT = "宋体"
 UI_FONT = "微软雅黑"
 CODE_FONT = "Consolas"
+# English reports render Latin text in Latin fonts and keep the CJK fonts only
+# as the East Asian font, for Chinese text quoted from targets. Chinese reports
+# use the CJK fonts for every script. Set per build by use_locale_fonts().
+LATIN_FONTS_EN = {BODY_FONT: "Cambria", UI_FONT: "Calibri"}
+_latin_fonts = {}
+
+
+def use_locale_fonts(locale):
+    global _latin_fonts
+    _latin_fonts = LATIN_FONTS_EN if locale == "en-US" else {}
 
 # ---------------------------------------------------------------------------
 # Localized labels
@@ -69,7 +79,7 @@ LABELS = {
         "sub_process": "4. 测试过程", "sub_risk": "5. 风险分析",
         "sub_fix": "6. 修复建议", "sub_status": "7. 修复情况",
         "chk_pass": "通过", "chk_fail": "不通过",
-        "kv_sep": "：", "lparen": "（", "rparen": "）", "cvss_sep": "/", "cvss_word": "CVSS分值",
+        "kv_sep": "：", "lparen": "（", "rparen": "）", "cvss_sep": "/", "cvss_word": "CVSS分值", "list_num_suffix": "）",
         "cvss_vector_row": "CVSS 向量", "cvss_overall": "综合评分 {c}",
         "cvss_metric_names": [["AV", "攻击向量"], ["AC", "攻击复杂度"], ["PR", "权限要求"], ["UI", "用户交互"],
                               ["S", "影响范围"], ["C", "机密性"], ["I", "完整性"], ["A", "可用性"]],
@@ -115,7 +125,7 @@ LABELS = {
         "sub_process": "4. 測試過程", "sub_risk": "5. 風險分析",
         "sub_fix": "6. 修復建議", "sub_status": "7. 修復情況",
         "chk_pass": "通過", "chk_fail": "不通過",
-        "kv_sep": "：", "lparen": "（", "rparen": "）", "cvss_sep": "/", "cvss_word": "CVSS分值",
+        "kv_sep": "：", "lparen": "（", "rparen": "）", "cvss_sep": "/", "cvss_word": "CVSS分值", "list_num_suffix": "）",
         "cvss_vector_row": "CVSS 向量", "cvss_overall": "綜合評分 {c}",
         "cvss_metric_names": [["AV", "攻擊向量"], ["AC", "攻擊複雜度"], ["PR", "權限要求"], ["UI", "使用者互動"],
                               ["S", "影響範圍"], ["C", "機密性"], ["I", "完整性"], ["A", "可用性"]],
@@ -161,7 +171,7 @@ LABELS = {
         "sub_process": "4. Test Process", "sub_risk": "5. Risk Analysis",
         "sub_fix": "6. Remediation", "sub_status": "7. Remediation Status",
         "chk_pass": "Pass", "chk_fail": "Fail",
-        "kv_sep": ": ", "lparen": " (", "rparen": ")", "cvss_sep": " / ", "cvss_word": "CVSS ",
+        "kv_sep": ": ", "lparen": " (", "rparen": ")", "cvss_sep": " / ", "cvss_word": "CVSS ", "list_num_suffix": ". ",
         "cvss_vector_row": "CVSS Vector", "cvss_overall": "Overall score {c}",
         "cvss_metric_names": [["AV", "Attack Vector"], ["AC", "Attack Complexity"], ["PR", "Privileges Required"], ["UI", "User Interaction"],
                               ["S", "Scope"], ["C", "Confidentiality"], ["I", "Integrity"], ["A", "Availability"]],
@@ -209,10 +219,11 @@ def set_cn_font(run, font=UI_FONT, size_pt=None, bold=None, color=None):
     if rFonts is None:
         rFonts = OxmlElement('w:rFonts')
         rPr.insert(0, rFonts)
-    rFonts.set(qn('w:ascii'), font)
-    rFonts.set(qn('w:hAnsi'), font)
+    latin = _latin_fonts.get(font, font)
+    rFonts.set(qn('w:ascii'), latin)
+    rFonts.set(qn('w:hAnsi'), latin)
     rFonts.set(qn('w:eastAsia'), font)
-    rFonts.set(qn('w:cs'), font)
+    rFonts.set(qn('w:cs'), latin)
     if size_pt is not None:
         run.font.size = Pt(size_pt)
     if bold is not None:
@@ -224,12 +235,12 @@ def set_cn_font(run, font=UI_FONT, size_pt=None, bold=None, color=None):
 def configure_styles(doc):
     """Style the built-in Normal + Heading 1/2/3 to match the delivery template."""
     normal = doc.styles['Normal']
-    normal.font.name = BODY_FONT
+    normal.font.name = _latin_fonts.get(BODY_FONT, BODY_FONT)
     normal.font.size = Pt(10.5)
     normal._element.rPr.rFonts.set(qn('w:eastAsia'), BODY_FONT)
     for lvl, sz in [(1, 16), (2, 14), (3, 12)]:
         st = doc.styles[f'Heading {lvl}']
-        st.font.name = UI_FONT
+        st.font.name = _latin_fonts.get(UI_FONT, UI_FONT)
         st.font.size = Pt(sz)
         st.font.bold = True
         st.font.color.rgb = TITLE_BLUE
@@ -286,14 +297,14 @@ def add_body_text(doc, text, size_pt=10.5):
     return p
 
 
-def add_list_item(doc, text, number=None, size_pt=10.5):
+def add_list_item(doc, text, number=None, size_pt=10.5, num_suffix="）"):
     p = doc.add_paragraph()
     pf = p.paragraph_format
     pf.left_indent = Cm(0.74)
     pf.first_line_indent = Cm(-0.74)
     pf.line_spacing = 1.5
     pf.space_after = Pt(2)
-    prefix = f"{number}）" if number else "• "
+    prefix = f"{number}{num_suffix}" if number else "• "
     r = p.add_run(prefix)
     set_cn_font(r, font=BODY_FONT, size_pt=size_pt)
     r2 = p.add_run(text)
@@ -675,7 +686,8 @@ def build_ch2(doc, data, meta):
     if intro:
         add_body_text(doc, intro)
     for i, step in enumerate(data.get('methodology', []), 1):
-        add_list_item(doc, f"{step.get('name','')}{L(meta, 'kv_sep')}{step.get('desc','')}", number=i)
+        add_list_item(doc, f"{step.get('name','')}{L(meta, 'kv_sep')}{step.get('desc','')}", number=i,
+                      num_suffix=L(meta, "list_num_suffix"))
     # 2.3 checklist
     add_heading(doc, L(meta, "s23"), 2)
     add_caption(doc, L(meta, "tbl_checklist"))
@@ -773,11 +785,11 @@ def build_vuln(doc, v, meta):
     # 5. risk analysis
     add_paragraph(doc, L(meta, "sub_risk"), font=UI_FONT, size_pt=11, bold=True, space_before=6, space_after=2)
     for i, item in enumerate(as_list(v.get('risk_analysis')), 1):
-        add_list_item(doc, item, number=i)
+        add_list_item(doc, item, number=i, num_suffix=L(meta, "list_num_suffix"))
     # 6. remediation
     add_paragraph(doc, L(meta, "sub_fix"), font=UI_FONT, size_pt=11, bold=True, space_before=6, space_after=2)
     for i, item in enumerate(as_list(v.get('remediation')), 1):
-        add_list_item(doc, item, number=i)
+        add_list_item(doc, item, number=i, num_suffix=L(meta, "list_num_suffix"))
     # 7. remediation status
     add_paragraph(doc, L(meta, "sub_status"), font=UI_FONT, size_pt=11, bold=True, space_before=6, space_after=2)
     add_body_text(doc, v.get('fix_status') or '—')
@@ -854,6 +866,7 @@ def build(data, output_path):
     sec.bottom_margin = Cm(2.54)
     sec.left_margin = Cm(2.8)
     sec.right_margin = Cm(2.8)
+    use_locale_fonts(meta.get('locale'))
     configure_styles(doc)
     setup_header(doc, meta)
     setup_footer(doc, meta)

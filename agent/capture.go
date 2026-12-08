@@ -131,9 +131,9 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 					case harness.ReasonTimeout, harness.ReasonMaxTurns:
 						// budget hit → settlement ran (facts/assets were written back);
 						// only the trailing text summary is missing, not a failure.
-						sum = "(run budget reached, wrap-up wrote back facts; no text summary this run, terminal: " + string(ev.Terminal.Reason) + "）"
+						sum = "(run budget reached, wrap-up wrote back facts; no text summary this run, terminal: " + string(ev.Terminal.Reason) + ")"
 					default:
-						sum = "(no summary, terminal: " + string(ev.Terminal.Reason) + "）"
+						sum = "(no summary, terminal: " + string(ev.Terminal.Reason) + ")"
 					}
 				}
 				u := ev.Terminal.Usage // cumulative token usage for this session

@@ -97,7 +97,7 @@ export function FindingsTab({ taskId }: { taskId: string }) {
         const f = queue.shift();
         if (!f) return;
         try {
-          await api.findingEnrich(f.node_id || f.id);
+          await api.findingEnrich(f.node_id || f.id, i18n.language);
         } catch {
           failed++;
         }
