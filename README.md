@@ -83,7 +83,7 @@ Open **http://localhost:8787**.
 The **full source is open** (AGPL-3.0). Requires Go 1.24+ / Node 20+ / PostgreSQL / Python 3 (report rendering):
 
 ```bash
-cd web && NEXT_EXPORT=1 npx next build && cd ..           # frontend static export
+cd web && npm ci && NEXT_EXPORT=1 npx next build && cd ..  # frontend static export (npm ci installs the locked versions)
 mkdir -p server/webui/dist && cp -r web/out/. server/webui/dist/   # embed the frontend (dist is a build artifact, untracked — create the dir first)
 CGO_ENABLED=0 go build -tags embedui -o antifox ./cmd/antifox
 ./antifox
