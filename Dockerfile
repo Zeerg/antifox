@@ -48,8 +48,10 @@ RUN apt-get update \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 # Report generation depends on python-docx (invoked by the Go side as a
-# subprocess via report_builder.py when rendering .docx)
-RUN pip install --no-cache-dir python-docx
+# subprocess via report_builder.py when rendering .docx), pinned with its
+# dependencies in report/pybuilder/requirements.txt
+COPY report/pybuilder/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.txt
 WORKDIR /app
 # Prebuilt binary for the target arch (dist/amd64/antifox or dist/arm64/antifox)
 COPY dist/${TARGETARCH}/antifox /app/antifox

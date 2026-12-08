@@ -204,7 +204,7 @@ sonar-scanner \
 
 ```bash
 # Install
-pip install semgrep
+pip install semgrep==1.188.0
 
 # Run a scan
 semgrep --config=auto .

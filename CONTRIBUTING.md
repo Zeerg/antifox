@@ -4,7 +4,7 @@ Contributions of code, docs, translations, and issue reports are welcome.
 
 ### Build from source
 
-Requirements: Go 1.24+, Node.js 20+, PostgreSQL, Python 3 (report rendering, needs `python-docx`).
+Requirements: Go 1.24+, Node.js 20+, PostgreSQL, Python 3 (report rendering: `pip install -r report/pybuilder/requirements.txt`).
 
 ```bash
 # 1. Frontend static export → embed

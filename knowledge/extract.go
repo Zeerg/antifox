@@ -80,7 +80,7 @@ func pythonExtract(path, script, requireMod string, raw []byte) (string, error) 
 		if len(detail) > 400 {
 			detail = "…" + detail[len(detail)-400:]
 		}
-		return "", fmt.Errorf("parse failed (python=%s; if libraries are missing, run pip install python-docx pdfplumber for it): %v: %s",
+		return "", fmt.Errorf("parse failed (python=%s; if libraries are missing, run pip install python-docx==1.2.0 pdfplumber==0.11.11 for it): %v: %s",
 			filepath.Base(py), err, detail)
 	}
 	return string(out), nil

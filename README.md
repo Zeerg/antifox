@@ -54,7 +54,7 @@ v2.0 is about one thing — **turning "can find it" into "can deliver it."** The
 
 ## Quick Start
 
-Requires **PostgreSQL**; exploration needs an **LLM** (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or configure it in the UI). Generating `.docx` reports needs `python3` + `python-docx` (bundled in the Docker image).
+Requires **PostgreSQL**; exploration needs an **LLM** (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or configure it in the UI). Generating `.docx` reports needs `python3` with the pinned packages in [`report/pybuilder/requirements.txt`](report/pybuilder/requirements.txt) (`pip install -r report/pybuilder/requirements.txt`; bundled in the Docker image).
 
 ### Option 1: One-command Docker deploy (recommended)
 
