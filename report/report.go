@@ -61,7 +61,7 @@ func Markdown(in Input) string {
 	sort.Strings(types)
 	for i, t := range types {
 		if i > 0 {
-			b.WriteString("、")
+			b.WriteString(", ")
 		}
 		fmt.Fprintf(&b, "%s %d", t, in.AssetCounts[t])
 	}

@@ -69,7 +69,7 @@ LABELS = {
         "sub_process": "4. 测试过程", "sub_risk": "5. 风险分析",
         "sub_fix": "6. 修复建议", "sub_status": "7. 修复情况",
         "chk_pass": "通过", "chk_fail": "不通过",
-        "kv_sep": "：", "lparen": "（", "rparen": "）", "cvss_sep": "/", "cvss_word": "CVSS分值",
+        "kv_sep": "：", "lparen": "（", "rparen": "）", "cvss_sep": "/", "cvss_word": "CVSS分值", "list_num_suffix": "）",
         "cvss_vector_row": "CVSS 向量", "cvss_overall": "综合评分 {c}",
         "cvss_metric_names": [["AV", "攻击向量"], ["AC", "攻击复杂度"], ["PR", "权限要求"], ["UI", "用户交互"],
                               ["S", "影响范围"], ["C", "机密性"], ["I", "完整性"], ["A", "可用性"]],
@@ -115,7 +115,7 @@ LABELS = {
         "sub_process": "4. 測試過程", "sub_risk": "5. 風險分析",
         "sub_fix": "6. 修復建議", "sub_status": "7. 修復情況",
         "chk_pass": "通過", "chk_fail": "不通過",
-        "kv_sep": "：", "lparen": "（", "rparen": "）", "cvss_sep": "/", "cvss_word": "CVSS分值",
+        "kv_sep": "：", "lparen": "（", "rparen": "）", "cvss_sep": "/", "cvss_word": "CVSS分值", "list_num_suffix": "）",
         "cvss_vector_row": "CVSS 向量", "cvss_overall": "綜合評分 {c}",
         "cvss_metric_names": [["AV", "攻擊向量"], ["AC", "攻擊複雜度"], ["PR", "權限要求"], ["UI", "使用者互動"],
                               ["S", "影響範圍"], ["C", "機密性"], ["I", "完整性"], ["A", "可用性"]],
@@ -161,7 +161,7 @@ LABELS = {
         "sub_process": "4. Test Process", "sub_risk": "5. Risk Analysis",
         "sub_fix": "6. Remediation", "sub_status": "7. Remediation Status",
         "chk_pass": "Pass", "chk_fail": "Fail",
-        "kv_sep": ": ", "lparen": " (", "rparen": ")", "cvss_sep": " / ", "cvss_word": "CVSS ",
+        "kv_sep": ": ", "lparen": " (", "rparen": ")", "cvss_sep": " / ", "cvss_word": "CVSS ", "list_num_suffix": ". ",
         "cvss_vector_row": "CVSS Vector", "cvss_overall": "Overall score {c}",
         "cvss_metric_names": [["AV", "Attack Vector"], ["AC", "Attack Complexity"], ["PR", "Privileges Required"], ["UI", "User Interaction"],
                               ["S", "Scope"], ["C", "Confidentiality"], ["I", "Integrity"], ["A", "Availability"]],
@@ -286,14 +286,14 @@ def add_body_text(doc, text, size_pt=10.5):
     return p
 
 
-def add_list_item(doc, text, number=None, size_pt=10.5):
+def add_list_item(doc, text, number=None, size_pt=10.5, num_suffix="）"):
     p = doc.add_paragraph()
     pf = p.paragraph_format
     pf.left_indent = Cm(0.74)
     pf.first_line_indent = Cm(-0.74)
     pf.line_spacing = 1.5
     pf.space_after = Pt(2)
-    prefix = f"{number}）" if number else "• "
+    prefix = f"{number}{num_suffix}" if number else "• "
     r = p.add_run(prefix)
     set_cn_font(r, font=BODY_FONT, size_pt=size_pt)
     r2 = p.add_run(text)
@@ -675,7 +675,8 @@ def build_ch2(doc, data, meta):
     if intro:
         add_body_text(doc, intro)
     for i, step in enumerate(data.get('methodology', []), 1):
-        add_list_item(doc, f"{step.get('name','')}{L(meta, 'kv_sep')}{step.get('desc','')}", number=i)
+        add_list_item(doc, f"{step.get('name','')}{L(meta, 'kv_sep')}{step.get('desc','')}", number=i,
+                      num_suffix=L(meta, "list_num_suffix"))
     # 2.3 checklist
     add_heading(doc, L(meta, "s23"), 2)
     add_caption(doc, L(meta, "tbl_checklist"))
@@ -773,11 +774,11 @@ def build_vuln(doc, v, meta):
     # 5. risk analysis
     add_paragraph(doc, L(meta, "sub_risk"), font=UI_FONT, size_pt=11, bold=True, space_before=6, space_after=2)
     for i, item in enumerate(as_list(v.get('risk_analysis')), 1):
-        add_list_item(doc, item, number=i)
+        add_list_item(doc, item, number=i, num_suffix=L(meta, "list_num_suffix"))
     # 6. remediation
     add_paragraph(doc, L(meta, "sub_fix"), font=UI_FONT, size_pt=11, bold=True, space_before=6, space_after=2)
     for i, item in enumerate(as_list(v.get('remediation')), 1):
-        add_list_item(doc, item, number=i)
+        add_list_item(doc, item, number=i, num_suffix=L(meta, "list_num_suffix"))
     # 7. remediation status
     add_paragraph(doc, L(meta, "sub_status"), font=UI_FONT, size_pt=11, bold=True, space_before=6, space_after=2)
     add_body_text(doc, v.get('fix_status') or '—')

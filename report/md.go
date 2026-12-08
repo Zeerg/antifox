@@ -26,14 +26,17 @@ func BuildMarkdown(ctx context.Context, pg *db.DB, in *GenInput) (string, map[st
 	doc := BuildDoc(ctx, pg, in)
 	loc := doc.Meta.Locale
 	L := func(zh, tw, en string) string { return pick(loc, zh, tw, en) }
+	// Punctuation follows the report language, matching kv_sep/lparen/rparen in
+	// pybuilder/report_builder.py.
+	kv, lp, rp := L("：", "：", ": "), L("（", "（", " ("), L("）", "）", ")")
 	assets := map[string]string{}
 	var b strings.Builder
 
 	// ── info header ──
 	b.WriteString("# " + doc.Meta.ReportTitle + "\n\n")
-	b.WriteString("> **" + L("出具方", "出具方", "Prepared by") + "**：" + doc.Meta.CompanyName + "  \n")
-	b.WriteString("> **" + L("报告日期", "報告日期", "Date") + "**：" + doc.Meta.Date +
-		"　·　**" + L("版本", "版本", "Version") + "**：" + doc.Meta.Version + "  \n")
+	b.WriteString("> **" + L("出具方", "出具方", "Prepared by") + "**" + kv + doc.Meta.CompanyName + "  \n")
+	b.WriteString("> **" + L("报告日期", "報告日期", "Date") + "**" + kv + doc.Meta.Date +
+		L("　·　", "　·　", " · ") + "**" + L("版本", "版本", "Version") + "**" + kv + doc.Meta.Version + "  \n")
 	var crit, high, med, low int
 	for _, s := range doc.Summary.Systems {
 		crit += s.Crit
@@ -41,11 +44,11 @@ func BuildMarkdown(ctx context.Context, pg *db.DB, in *GenInput) (string, map[st
 		med += s.Med
 		low += s.Low
 	}
-	b.WriteString("> **" + L("漏洞统计", "漏洞統計", "Findings") + "**：" +
-		fmt.Sprintf("%s %d · %s %d · %s %d · %s %d（%s %d）\n",
+	b.WriteString("> **" + L("漏洞统计", "漏洞統計", "Findings") + "**" + kv +
+		fmt.Sprintf("%s %d · %s %d · %s %d · %s %d%s%s %d%s\n",
 			L("严重", "嚴重", "Critical"), crit, L("高危", "高危", "High"), high,
 			L("中危", "中危", "Medium"), med, L("低危", "低危", "Low"), low,
-			L("共", "共", "total"), crit+high+med+low))
+			lp, L("共", "共", "total"), crit+high+med+low, rp))
 	b.WriteString("\n---\n\n")
 
 	s1 := L("漏洞描述", "漏洞描述", "Description")
@@ -70,7 +73,7 @@ func BuildMarkdown(ctx context.Context, pg *db.DB, in *GenInput) (string, map[st
 			if v.CVSSScore > 0 {
 				paren += "/" + L("CVSS分值", "CVSS分值", "CVSS ") + fmt.Sprintf("%.1f", v.CVSSScore)
 			}
-			b.WriteString(fmt.Sprintf("### %d.%d %s（%s）\n\n", sysIdx, vulnIdx, v.Title, paren))
+			b.WriteString(fmt.Sprintf("### %d.%d %s%s%s%s\n\n", sysIdx, vulnIdx, v.Title, lp, paren, rp))
 			// attribute table
 			b.WriteString("| | |\n|---|---|\n")
 			b.WriteString("| **" + tTarget + "** | " + mdCell(nz(v.Target, v.URL)) + " |\n")
