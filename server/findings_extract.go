@@ -53,7 +53,7 @@ func (s *Server) extractFindings(w http.ResponseWriter, r *http.Request) {
 				if rr := []rune(d); len(rr) > 200 {
 					d = string(rr[:200])
 				}
-				fb.WriteString("：")
+				fb.WriteString(": ")
 				fb.WriteString(d)
 			}
 			fb.WriteString("\n")

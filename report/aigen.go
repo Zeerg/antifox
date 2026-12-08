@@ -103,7 +103,7 @@ func aiReportLevel(ctx context.Context, pg *db.DB, in *GenInput, sk *skillConten
 		fmt.Fprintf(&sb, "[Test scope / target systems] %s\n\n[Findings list]\n", truncateRune(sc, 1500))
 	}
 	for _, f := range in.Findings {
-		fmt.Fprintf(&sb, "- [%s] %s：%s\n", severityName(loc, f.Severity), nz(f.VulnClass, "-"), truncateRune(f.Summary, 80))
+		fmt.Fprintf(&sb, "- [%s] %s: %s\n", severityName(loc, f.Severity), nz(f.VulnClass, "-"), truncateRune(f.Summary, 80))
 	}
 	dir := outputLangDirective(loc)
 	data := reportLevelPromptData{Company: in.CompanyName, Project: in.ProjectName, Client: in.ClientName, FindingsList: sb.String(), LangDirective: dir}
