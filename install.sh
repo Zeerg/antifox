@@ -63,7 +63,7 @@ install_local(){
       local pw; pw="$(ask 'Postgres password (Enter for random)' "$(rand)")"
       docker run -d --name antifox-pg -p 5432:5432 \
         -e POSTGRES_USER=antifox -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=antifox \
-        -v antifox-pg:/var/lib/postgresql/data postgres:16-alpine
+        -v antifox-pg:/var/lib/postgresql/data postgres:16-alpine@sha256:a0aa83bb6b608d6d3471e79745b6be0fd25f09d1ae6a2ad87bb4b0074816ffbf
       DB_HOST=127.0.0.1 DB_PORT=5432 DB_USER=antifox DB_PASS="$pw" DB_NAME=antifox DB_SSL=disable ;;
     *)
       DB_HOST="$(ask 'Database host' 127.0.0.1)"

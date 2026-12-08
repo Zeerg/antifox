@@ -73,7 +73,7 @@ docker run --rm --net host --pid host --userns host --cap-add audit_control \
   -v /var/lib:/var/lib:ro \
   -v /var/run/docker.sock:/var/run/docker.sock:ro \
   --label docker_bench_security \
-  docker/docker-bench-security
+  docker/docker-bench-security:latest@sha256:ddbdf4f86af4405da4a8a7b7cc62bb63bfeb75e85bf22d2ece70c204d7cfabb8
 ```
 
 ### Container-configuration checks

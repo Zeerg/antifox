@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
 # Runtime image (no in-image compilation): installs the usual tools and drops in
 # a PRE-BUILT Linux single binary. The binary is cross-compiled by CI's binaries
@@ -11,7 +11,10 @@
 #   cp -r web/out server/webui/dist
 #   CGO_ENABLED=0 GOARCH=amd64 go build -tags embedui -o dist/amd64/antifox ./cmd/antifox
 #   docker build -t antifox:local .
-FROM python:3.12-slim-bookworm
+#
+# The base image and the syntax line are pinned to the multi-arch index digests
+# their tags resolved to on 2026-12-08 (Python 3.12.16, dockerfile 1.29.0).
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 ARG TARGETARCH
 # Usual tools: ripgrep / curl / vim, plus a set of standard recon utilities
 # (add/remove as needed). Node 20.x comes from NodeSource: bookworm's apt nodejs
