@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -28,6 +29,10 @@ const (
 	// keywordMaxTermBytes matches PostgreSQL's tsvector/tsquery MAXSTRLEN
 	// (2047 bytes); longer lexemes are dropped by Postgres anyway.
 	keywordMaxTermBytes = 2047
+	// keywordPrefixMinRunes is the shortest term that also matches the words it
+	// starts ("inject" finds "injection"). A shorter term matches whole words
+	// only: "id" as a prefix would match "idle" and "identity".
+	keywordPrefixMinRunes = 3
 )
 
 // keywordSplitPattern replaces punctuation and ASCII symbols (which ICU locales
@@ -88,6 +93,42 @@ func searchTerms(query string) []string {
 	return kept
 }
 
+// matchesAsPrefix reports whether a term also matches the words it starts.
+// Short terms and numbers match whole words only: "443" must not find "4430".
+func matchesAsPrefix(term string) bool {
+	if utf8.RuneCountInString(term) < keywordPrefixMinRunes {
+		return false
+	}
+	return strings.IndexFunc(term, unicode.IsLetter) >= 0
+}
+
+// ftsQueries builds the two to_tsquery inputs for terms: exact matches whole
+// words, and loose also matches by prefix where matchesAsPrefix allows it.
+func ftsQueries(terms []string) (exact, loose string) {
+	prefixed := make([]string, len(terms))
+	for i, t := range terms {
+		prefixed[i] = t
+		if matchesAsPrefix(t) {
+			prefixed[i] += ":*"
+		}
+	}
+	return strings.Join(terms, " | "), strings.Join(prefixed, " | ")
+}
+
+// ftsQueryCTE defines fts_query(exact, loose) from the two ftsQueries strings.
+func ftsQueryCTE(exactArg, looseArg string) string {
+	return `fts_query AS (
+			SELECT to_tsquery('simple', ` + exactArg + `::text) AS exact,
+			       to_tsquery('simple', ` + looseArg + `::text) AS loose
+		)`
+}
+
+// ftsScoreExpr ranks docs.vec against fts_query as the mean of the whole-word
+// rank and the prefix rank. A word matched only by prefix scores half of what
+// the whole word would, and a document with no prefix-only matches keeps its
+// plain ts_rank.
+const ftsScoreExpr = `((ts_rank(docs.vec, fts_query.exact) + ts_rank(docs.vec, fts_query.loose)) / 2)::double precision`
+
 // keywordDocVector mirrors searchTerms on the document side: punctuation and
 // ASCII symbols become a space before parsing, so "report.pdf" or
 // "blocked_address" yield the same lexemes the query terms do instead of one
@@ -115,7 +156,8 @@ func cjkScoreExpr(termCount int) string {
 // SearchKnowledgeKeyword is the no-embedder fallback: full-text search (plus
 // CJK substring matching when CJK terms are present) over title/category/content
 // matching any query term, ranked by lexical score, scoped to global + the
-// given task. Each hit's content is the passage around the matched terms.
+// given task. A term also matches the words it starts (see matchesAsPrefix).
+// Each hit's content is the passage around the matched terms.
 func (d *DB) SearchKnowledgeKeyword(query string, taskID int64, topK int) ([]KnowledgeHit, error) {
 	if topK <= 0 {
 		topK = 5
@@ -148,21 +190,22 @@ func (d *DB) SearchKnowledgeKeyword(query string, taskID int64, topK int) ([]Kno
 	var q string
 	switch {
 	case len(cjkTerms) == 0:
-		ftsArg := addArg(strings.Join(ftsTerms, " | "))
+		exact, loose := ftsQueries(ftsTerms)
 		// MATERIALIZED keeps Postgres from inlining the vector expression into
 		// both the match and the rank, which would parse every document twice.
 		// Only id, updated_at, and vec are materialized; full row columns are
 		// joined back after LIMIT topK.
-		q = `WITH docs AS MATERIALIZED (
+		q = `WITH ` + ftsQueryCTE(addArg(exact), addArg(loose)) + `,
+		docs AS MATERIALIZED (
 			SELECT id, updated_at,
 			` + keywordDocVector + ` AS vec
 			FROM knowledge_docs
 			WHERE ` + scopeClause + `
 		),
 		ranked AS (
-			SELECT docs.id, docs.updated_at, ts_rank(docs.vec, query) AS score
-			FROM docs, to_tsquery('simple', ` + ftsArg + `::text) AS query
-			WHERE docs.vec @@ query
+			SELECT docs.id, docs.updated_at, ` + ftsScoreExpr + ` AS score
+			FROM docs, fts_query
+			WHERE docs.vec @@ fts_query.loose
 			ORDER BY score DESC, docs.updated_at DESC
 			LIMIT ` + strconv.Itoa(topK) + `
 		)
@@ -204,15 +247,14 @@ func (d *DB) SearchKnowledgeKeyword(query string, taskID int64, topK int) ([]Kno
 		ORDER BY r.score DESC, r.updated_at DESC`
 
 	default:
-		ftsArg := addArg(strings.Join(ftsTerms, " | "))
+		exact, loose := ftsQueries(ftsTerms)
 		cjkJSON, err := json.Marshal(cjkTerms)
 		if err != nil {
 			return nil, err
 		}
+		ftsCTE := ftsQueryCTE(addArg(exact), addArg(loose))
 		cjkArg := addArg(string(cjkJSON))
-		q = `WITH fts_query AS (
-			SELECT to_tsquery('simple', ` + ftsArg + `::text) AS q
-		),
+		q = `WITH ` + ftsCTE + `,
 		cjk_terms AS (
 			SELECT t.term FROM jsonb_array_elements_text(` + cjkArg + `::jsonb) AS t(term)
 		),
@@ -230,9 +272,9 @@ func (d *DB) SearchKnowledgeKeyword(query string, taskID int64, topK int) ([]Kno
 		),
 		ranked AS (
 			SELECT docs.id, docs.updated_at,
-			(CASE WHEN docs.vec @@ fts_query.q THEN ts_rank(docs.vec, fts_query.q)::double precision ELSE 0.0 END) + docs.cjk_score AS score
+			(CASE WHEN docs.vec @@ fts_query.loose THEN ` + ftsScoreExpr + ` ELSE 0.0 END) + docs.cjk_score AS score
 			FROM docs, fts_query
-			WHERE docs.vec @@ fts_query.q OR docs.cjk_score > 0
+			WHERE docs.vec @@ fts_query.loose OR docs.cjk_score > 0
 			ORDER BY score DESC, docs.updated_at DESC
 			LIMIT ` + strconv.Itoa(topK) + `
 		)
@@ -307,8 +349,13 @@ func findTermHits(runes []rune, terms []string) []termHit {
 		runes []rune
 		idx   int
 	}
+	type prefixTerm struct {
+		text string
+		idx  int
+	}
 	wordIndex := make(map[string]int, len(terms))
 	var cjkTerms []cjkTerm
+	var prefixTerms []prefixTerm
 	for i, raw := range terms {
 		if raw == "" {
 			continue
@@ -323,6 +370,9 @@ func findTermHits(runes []rune, terms []string) []termHit {
 			t := strings.ToLower(raw)
 			if _, exists := wordIndex[t]; !exists {
 				wordIndex[t] = i
+				if matchesAsPrefix(t) {
+					prefixTerms = append(prefixTerms, prefixTerm{text: t, idx: i})
+				}
 			}
 		}
 	}
@@ -338,8 +388,17 @@ func findTermHits(runes []rune, terms []string) []termHit {
 			for j < len(runes) && isTermRune(runes[j]) {
 				j++
 			}
-			if t, ok := wordIndex[strings.ToLower(string(runes[i:j]))]; ok {
+			word := strings.ToLower(string(runes[i:j]))
+			if t, ok := wordIndex[word]; ok {
 				hits = append(hits, termHit{i, j, t})
+			} else {
+				// Mirror the search itself: the first term that starts the word.
+				for _, p := range prefixTerms {
+					if strings.HasPrefix(word, p.text) {
+						hits = append(hits, termHit{i, j, p.idx})
+						break
+					}
+				}
 			}
 			i = j
 		}

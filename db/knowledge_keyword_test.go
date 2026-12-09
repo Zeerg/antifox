@@ -52,6 +52,30 @@ func TestSearchTerms(t *testing.T) {
 	}
 }
 
+func TestFTSQueries(t *testing.T) {
+	// Prefix matching needs keywordPrefixMinRunes runes and at least one letter.
+	exact, loose := ftsQueries([]string{"inject", "id", "443", "2021", "log4j", "ab1", "naïve"})
+	if want := "inject | id | 443 | 2021 | log4j | ab1 | naïve"; exact != want {
+		t.Errorf("exact query = %q, want %q", exact, want)
+	}
+	if want := "inject:* | id | 443 | 2021 | log4j:* | ab1:* | naïve:*"; loose != want {
+		t.Errorf("loose query = %q, want %q", loose, want)
+	}
+}
+
+func TestKeywordExcerptFindsPrefixMatch(t *testing.T) {
+	filler := strings.Repeat("lorem ipsum dolor sit amet ", 200)
+	doc := "Intro paragraph. " + filler + "Blind SQL injection in the search parameter. " + filler
+	got := keywordExcerpt(doc, []string{"inject"})
+	if !strings.Contains(got, "injection") || strings.HasPrefix(got, "Intro") {
+		t.Fatalf("excerpt should be the passage around the prefix match, got %q", got)
+	}
+	// A term too short to match by prefix finds nothing, so the start comes back.
+	if got := keywordExcerpt(doc, []string{"bl"}); !strings.HasPrefix(got, "Intro") {
+		t.Fatalf("a %d-rune term must not match by prefix, got %q", len("bl"), got)
+	}
+}
+
 func TestKeywordExcerptShortDocWhole(t *testing.T) {
 	doc := "Short doc about SSRF."
 	if got := keywordExcerpt(doc, []string{"ssrf"}); got != doc {
@@ -478,6 +502,89 @@ func TestSearchKnowledgeKeyword(t *testing.T) {
 		Content: "Reference code +987654 recorded in output."})
 	if symHits := search("987654", 0); !slices.ContainsFunc(symHits, func(h KnowledgeHit) bool { return h.DocID == symDoc }) {
 		t.Errorf("symbol-prefixed query '987654' missed doc %d, got %+v", symDoc, symHits)
+	}
+}
+
+// TestSearchKnowledgeKeywordPrefix checks that a term matches the words it
+// starts, that a whole-word match outranks a prefix-only one, and that short
+// and numeric terms match whole words only. Skips if PG is unreachable.
+func TestSearchKnowledgeKeywordPrefix(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	ours := map[int64]bool{}
+	add := func(title, content string) int64 {
+		t.Helper()
+		id, err := d.AddKnowledgeDoc(&KnowledgeDoc{Category: "prefix-test", Title: title, Content: content})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ours[id] = true
+		return id
+	}
+	defer func() {
+		for id := range ours {
+			d.DeleteKnowledgeDoc(id) //nolint:errcheck
+		}
+	}()
+	search := func(query string) []KnowledgeHit {
+		t.Helper()
+		hits, err := d.SearchKnowledgeKeyword(query, 0, 50)
+		if err != nil {
+			t.Fatalf("search %q: %v", query, err)
+		}
+		var mine []KnowledgeHit
+		for _, h := range hits {
+			if ours[h.DocID] {
+				mine = append(mine, h)
+			}
+		}
+		return mine
+	}
+	ids := func(hits []KnowledgeHit) []int64 {
+		out := make([]int64, len(hits))
+		for i, h := range hits {
+			out[i] = h.DocID
+		}
+		return out
+	}
+
+	// Unique per run so other documents in the database cannot match.
+	tok := "pfx" + fmt.Sprintf("%x", time.Now().UnixNano())
+	filler := strings.Repeat("Lorem ipsum dolor sit amet, consectetur adipiscing elit. ", 120)
+	// Inserted oldest-first so updated_at cannot put the whole-word match first.
+	whole := add("Whole word", "Notes on "+tok+" handling.")
+	longer := add("Longer word", "Handbook start. "+filler+"Notes on "+tok+"ation handling. "+filler)
+
+	hits := search(tok)
+	if got := ids(hits); !slices.Equal(got, []int64{whole, longer}) {
+		t.Fatalf("query %q: got docs %v, want whole-word doc %d then prefix doc %d", tok, got, whole, longer)
+	}
+	if !(hits[0].Score > hits[1].Score) {
+		t.Errorf("whole-word score %v should exceed prefix-only score %v", hits[0].Score, hits[1].Score)
+	}
+	if !strings.Contains(hits[1].Content, tok+"ation") || strings.HasPrefix(hits[1].Content, "Handbook start") {
+		t.Errorf("excerpt should be the passage around the prefix match, got %q", hits[1].Content)
+	}
+	if got := ids(search(tok + "ation")); !slices.Equal(got, []int64{longer}) {
+		t.Errorf("query %q: got docs %v, want only %d (a longer term must not match a shorter word)", tok+"ation", got, longer)
+	}
+	// The mixed FTS + CJK query path applies the same prefix matching.
+	if got := ids(search(tok + " 授权")); !slices.Equal(got, []int64{whole, longer}) {
+		t.Errorf("mixed query: got docs %v, want %v", got, []int64{whole, longer})
+	}
+
+	wordsOnly := add("Whole words only", "Service qz"+tok+" listens on port 99170443.")
+	for _, q := range []string{"qz", "9917"} {
+		if got := ids(search(q)); slices.Contains(got, wordsOnly) {
+			t.Errorf("query %q matched doc %d by prefix; short and numeric terms match whole words only", q, wordsOnly)
+		}
+	}
+	if got := ids(search("99170443")); !slices.Contains(got, wordsOnly) {
+		t.Errorf("whole number 99170443 missed doc %d, got %v", wordsOnly, got)
 	}
 }
 
