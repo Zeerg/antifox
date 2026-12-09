@@ -127,15 +127,6 @@ Better:
 - `Show whether a user in one organization can read or change another organization's data.`
 - `Show whether a logged-in user can make the server run code or reveal its secrets through any input.`
 
-Put the accounts, URLs and rules in the description, not the goal.
-
-### The chat page is not an engagement
-
-The chat page has two agents, and neither replaces a task:
-
-- **Auto** operates the platform for you, and it can start tasks. A task it starts has no name and no egress setting. It has no timeout unless Auto passes one, and it starts immediately, so you cannot review the goal first. If Auto drafts a goal, review it and create the task yourself.
-- **The solo pentest agent** works through a whole engagement alone, inside the conversation, with no planner, workers or exploration graph. It suits a quick, narrow check.
-
 ## More Screens
 
 | Dashboard | Tasks |
