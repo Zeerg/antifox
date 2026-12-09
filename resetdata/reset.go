@@ -9,8 +9,10 @@ package resetdata
 import (
 	"fmt"
 	"log"
+	"os"
 
 	"antifox/db"
+	"antifox/engine/tool"
 )
 
 // ApplyPending runs a pending reset, if any. It must be called after the DB is
@@ -46,6 +48,11 @@ func ApplyPending(pg *db.DB, dataDir, skillDir string) {
 func wipe(pg *db.DB, dataDir, skillDir string) error {
 	if err := WipeDataDir(dataDir, skillDir); err != nil {
 		return fmt.Errorf("data dir not fully wiped, database left untouched: %w", err)
+	}
+	// Background-command output, kept per session id outside the data dir. No
+	// session exists yet at boot, so nothing live is in there.
+	if err := os.RemoveAll(tool.BaseTaskDir()); err != nil {
+		return fmt.Errorf("background task output not removed, database left untouched: %w", err)
 	}
 	return pg.WipeEngagementData()
 }
