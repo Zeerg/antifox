@@ -32,7 +32,13 @@ var partialEntries = map[string]func(name string) bool{
 // skillDir is kept too when it lies inside dataDir. It keeps going after a
 // failed removal and returns every error, so the caller can skip the DB wipe.
 func WipeDataDir(dataDir, skillDir string) error {
-	if err := checkOwnedDataDir(dataDir); err != nil {
+	exe, _ := os.Executable() // "" on error skips the install-directory check
+	return wipeDataDir(dataDir, skillDir, exe)
+}
+
+// wipeDataDir is WipeDataDir with the running executable's path passed in.
+func wipeDataDir(dataDir, skillDir, exe string) error {
+	if err := checkOwnedDataDir(dataDir, exe); err != nil {
 		return err
 	}
 	keep := map[string]bool{}
@@ -78,11 +84,17 @@ func removeChildren(dir string, keep func(string) bool) error {
 
 // checkOwnedDataDir refuses to wipe a directory that doesn't look like an
 // AntiFox data dir, because -data can point anywhere and everything not on the
-// keep list is deleted. jwt.key is written there on first boot.
-func checkOwnedDataDir(dataDir string) error {
+// keep list is deleted. jwt.key is written there on first boot. That includes
+// an install directory named by -data, so a directory that holds the running
+// executable (exe) is refused as well: the wipe would delete the binary and
+// everything installed beside it.
+func checkOwnedDataDir(dataDir, exe string) error {
 	abs, err := filepath.Abs(dataDir)
 	if err != nil {
 		return err
+	}
+	if exe != "" && topEntryWithin(realPath(abs), realPath(exe)) != "" {
+		return fmt.Errorf("data dir %s contains the running executable %s, so it looks like the install directory; refusing to wipe it", abs, exe)
 	}
 	if home, err := os.UserHomeDir(); err == nil && abs == filepath.Clean(home) {
 		return fmt.Errorf("data dir %s is the home directory; refusing to wipe it", abs)
@@ -99,6 +111,15 @@ func checkOwnedDataDir(dataDir string) error {
 		}
 	}
 	return nil
+}
+
+// realPath resolves symlinks so that two spellings of one location compare
+// equal. A path that cannot be resolved is returned as given.
+func realPath(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return path
 }
 
 // topEntryWithin returns the first path element of path relative to dir, or ""

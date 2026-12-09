@@ -95,3 +95,65 @@ func TestWipeDataDirRefusesForeignDirectories(t *testing.T) {
 		})
 	}
 }
+
+// With -data set to the install directory, jwt.key is present because the
+// server wrote it there, so only the executable gives the directory away.
+func TestWipeDataDirRefusesInstallDirectory(t *testing.T) {
+	cases := map[string]string{ // executable path inside the data dir
+		"executable at the top":        "antifox",
+		"executable in a subdirectory": "bin/antifox",
+	}
+	for name, exe := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			files := []string{"jwt.key", exe, "config.json", "start.sh", "venv/bin/python3", "skills/xss-testing/SKILL.md"}
+			writeFiles(t, dir, files...)
+			err := wipeDataDir(dir, filepath.Join(dir, "skills"), filepath.Join(dir, exe))
+			if err == nil || !strings.Contains(err.Error(), "refusing") {
+				t.Fatalf("want refusal, got %v", err)
+			}
+			for _, f := range files {
+				if !exists(filepath.Join(dir, f)) {
+					t.Errorf("%s was removed despite the refusal", f)
+				}
+			}
+		})
+	}
+}
+
+func TestWipeDataDirRefusesInstallDirectoryReachedThroughSymlink(t *testing.T) {
+	install := t.TempDir()
+	files := []string{"jwt.key", "antifox", "config.json"}
+	writeFiles(t, install, files...)
+	link := filepath.Join(t.TempDir(), "data")
+	if err := os.Symlink(install, link); err != nil {
+		t.Skipf("cannot create a symlink (%v) — skipping", err)
+	}
+	err := wipeDataDir(link, filepath.Join(link, "skills"), filepath.Join(install, "antifox"))
+	if err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Fatalf("want refusal, got %v", err)
+	}
+	for _, f := range files {
+		if !exists(filepath.Join(install, f)) {
+			t.Errorf("%s was removed despite the refusal", f)
+		}
+	}
+}
+
+// The default layout puts data/ beside the executable, which must still be wiped.
+func TestWipeDataDirAllowsDataDirBesideExecutable(t *testing.T) {
+	install := t.TempDir()
+	writeFiles(t, install, "antifox", "config.json", "data/jwt.key", "data/payload.txt")
+	data := filepath.Join(install, "data")
+	if err := wipeDataDir(data, filepath.Join(data, "skills"), filepath.Join(install, "antifox")); err != nil {
+		t.Fatalf("wipeDataDir: %v", err)
+	}
+	if exists(filepath.Join(data, "payload.txt")) {
+		t.Error("engagement file data/payload.txt was kept")
+	}
+	for _, f := range []string{"antifox", "config.json", "data/jwt.key"} {
+		if !exists(filepath.Join(install, f)) {
+			t.Errorf("%s was removed", f)
+		}
+	}
+}
