@@ -781,7 +781,7 @@ CREATE INDEX IF NOT EXISTS idx_knowledge_logs_task ON knowledge_retrieval_logs(t
 -- embedder config (singleton): OpenAI-compatible embeddings endpoint. api_key is never echoed to the UI.
 CREATE TABLE IF NOT EXISTS knowledge_config (
     id         INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-    enabled    BOOLEAN NOT NULL DEFAULT false,             -- semantic-search switch; off = keyword only
+    enabled    BOOLEAN NOT NULL DEFAULT true,              -- semantic-search switch; off = keyword only
     base_url   TEXT NOT NULL DEFAULT 'builtin',
     model      TEXT NOT NULL DEFAULT 'potion-base-8M',
     api_key    TEXT NOT NULL DEFAULT '',

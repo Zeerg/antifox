@@ -3,7 +3,7 @@ package db
 // Knowledge base (two-layer RAG): global library + per-task library.
 // Docs live in knowledge_docs (scope=global|task). Semantic search adds
 // knowledge_chunks (pgvector, created best-effort by ensureKnowledgeVectorSchema);
-// when pgvector is absent everything degrades to keyword (ILIKE) search over docs.
+// when pgvector is absent everything degrades to keyword (full-text) search over docs.
 
 import (
 	"database/sql"
@@ -79,7 +79,7 @@ func (d *DB) GetKnowledgeConfig() (*KnowledgeConfig, error) {
 	err := d.QueryRow(`SELECT enabled, base_url, model, COALESCE(api_key,''), dim FROM knowledge_config WHERE id=1`).
 		Scan(&c.Enabled, &c.BaseURL, &c.Model, &c.APIKey, &c.Dim)
 	if err == sql.ErrNoRows {
-		return &KnowledgeConfig{BaseURL: "builtin", Model: "potion-base-8M", Dim: 256}, nil
+		return &KnowledgeConfig{Enabled: true, BaseURL: "builtin", Model: "potion-base-8M", Dim: 256}, nil
 	}
 	if err != nil {
 		return nil, err
@@ -349,34 +349,6 @@ func (d *DB) SearchKnowledgeVector(queryVec []float32, model string, taskID int6
 		FROM knowledge_chunks kc JOIN knowledge_docs dc ON dc.id = kc.doc_id
 		WHERE kc.embed_model = $2 AND ` + scopeClause + `
 		ORDER BY kc.embedding <=> $1::vector
-		LIMIT ` + strconv.Itoa(topK)
-	rows, err := d.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanKnowledgeHits(rows)
-}
-
-// SearchKnowledgeKeyword is the no-embedder fallback: ILIKE over title/content/
-// category, scoped to global + the given task. Returns doc excerpts.
-func (d *DB) SearchKnowledgeKeyword(query string, taskID int64, topK int) ([]KnowledgeHit, error) {
-	if topK <= 0 {
-		topK = 5
-	}
-	like := "%" + strings.TrimSpace(query) + "%"
-	scopeClause := "(scope='global'"
-	args := []any{like}
-	if taskID > 0 {
-		scopeClause += " OR (scope='task' AND task_id=$2)"
-		args = append(args, taskID)
-	}
-	scopeClause += ")"
-	q := `SELECT id, title, category, scope, LEFT(content, 1200) AS content,
-		(CASE WHEN title ILIKE $1 THEN 1.0 WHEN category ILIKE $1 THEN 0.8 ELSE 0.5 END) AS score
-		FROM knowledge_docs
-		WHERE (title ILIKE $1 OR content ILIKE $1 OR category ILIKE $1) AND ` + scopeClause + `
-		ORDER BY score DESC, updated_at DESC
 		LIMIT ` + strconv.Itoa(topK)
 	rows, err := d.Query(q, args...)
 	if err != nil {
