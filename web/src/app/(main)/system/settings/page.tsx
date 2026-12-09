@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { ResetDataCard } from "@/app/(main)/system/settings/_components/reset-data-card";
 import { UpdateCard } from "@/app/(main)/system/settings/_components/update-card";
 import { api } from "@/lib/api";
 import type { Settings } from "@/lib/types";
@@ -484,6 +485,8 @@ export default function SystemSettingsPage() {
           </div>
         </CardContent>
       </Card>
+
+      <ResetDataCard />
       </div>
     </div>
   );

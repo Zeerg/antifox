@@ -1,0 +1,21 @@
+import { get, post } from "@/lib/api";
+
+// Engagement-data reset. The POST only flags the reset: the server restarts and
+// wipes at its next boot, so completion is read back from last_result.
+export interface ResetDataStatus {
+  counts: {
+    tasks: number;
+    findings: number;
+    assets: number;
+    companies: number;
+    conversations: number;
+    reports: number;
+  };
+  pending: boolean;
+  last_result: { at: string; ok: boolean; error: string } | null; // null if a reset never ran
+}
+
+export const resetDataStatus = () => get<ResetDataStatus>("/settings/reset-data");
+
+export const requestResetData = (confirm: string) =>
+  post<{ ok: boolean; requested_at: string }>("/settings/reset-data", { confirm });
