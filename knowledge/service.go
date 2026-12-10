@@ -102,12 +102,12 @@ func (s *Service) Search(ctx context.Context, query string, taskID int64, topK i
 	if s.SemanticReady() {
 		if cfg, err := s.embedConfig(); err == nil {
 			if vecs, err := EmbedTexts(ctx, cfg, []string{query}); err == nil && len(vecs) == 1 {
-				if hits, err := s.pg.SearchKnowledgeVector(vecs[0], cfg.Model, taskID, topK); err == nil {
+				if hits, err := s.pg.SearchKnowledgeVector(vecs[0], cfg.Model, taskID, topK); err == nil && len(hits) > 0 {
 					return hits, "semantic", nil
 				}
 			}
 		}
-		// any semantic failure (embed/query) silently falls through to keyword
+		// any semantic failure (embed/query) or empty vector index silently falls through to keyword
 	}
 	hits, err := s.pg.SearchKnowledgeKeyword(query, taskID, topK)
 	return hits, "keyword", err
@@ -160,7 +160,7 @@ func (s *Service) TestEmbedder(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if strings.TrimSpace(cfg.APIKey) == "" {
+	if !cfg.IsBuiltin() && strings.TrimSpace(cfg.APIKey) == "" {
 		return 0, fmt.Errorf("api_key not configured")
 	}
 	vecs, err := EmbedTexts(ctx, cfg, []string{"knowledge base connectivity test"})
