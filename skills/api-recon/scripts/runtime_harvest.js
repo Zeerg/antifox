@@ -97,7 +97,7 @@ function neutralize(txt, n) {
   const launchArgs = ['--no-sandbox', '--disable-dev-shm-usage', '--ignore-certificate-errors'];
   if (cfg.proxy) launchArgs.push(`--proxy-server=${cfg.proxy}`);
   const browser = await puppeteer.launch({
-    executablePath: cfg.chromium, headless: cfg.headless ? 'new' : false,
+    executablePath: cfg.chromium, headless: Boolean(cfg.headless),
     args: launchArgs
   });
   const page = await browser.newPage();
@@ -181,7 +181,7 @@ function neutralize(txt, n) {
   // set auth cookies
   if (cfg.cookies) {
     for (const c of cfg.cookies)
-      await page.setCookie({ name: c.name, value: cookieValue(c.value), domain: host, path: c.path || '/' });
+      await browser.setCookie({ name: c.name, value: cookieValue(c.value), domain: host, path: c.path || '/' });
   }
 
   // boot
