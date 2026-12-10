@@ -93,6 +93,40 @@ Full steps (skill embedding, dev hot-reload) are in [CONTRIBUTING.md](CONTRIBUTI
 
 > **One-click update:** for a binary/source deploy, launch via `./start.sh` or systemd (see [`deploy/antifox.service`](deploy/antifox.service), set `RestartForceExitStatus=75`) to check for and install new versions from **System Settings** (SHA256 verify / atomic swap / rollback; data unaffected). For Docker, use `docker compose pull`.
 
+## Running an Engagement
+
+An engagement is a **task**. Only a task runs the full engine: AntiFox breaks the goal into goals, the planner dispatches intents, and workers execute them. Findings, activity, tokens, approvals and reports all belong to the task. Start one with **New Task**. Don't start one from the chat page.
+
+1. **Load background (optional).** Add documents to the knowledge base: scope and authorization, product documentation, checklists. Global documents serve every task; per-task documents serve one.
+2. **Create the task.** Fill in:
+   - **Task name / target**: a name you will recognize later.
+   - **Description**: the setup. Target URLs, test accounts, what is in and out of scope, rules of engagement. The goal decomposer reads it as background.
+   - **Goal**: the outcomes you want (see below).
+   - **LLM Profile**: the profile used by this task's planner and workers.
+   - **Task timeout**: leave it empty only if your goals can actually be met. A task ends on its own only when the planner judges every goal met. At the timeout, each agent writes back, the planner gives its final verdict, and the task ends as timed out.
+3. **Steer it from the task's conversation.** The task's main agent is your interface to a running task:
+   - ask it about progress;
+   - ask it to change direction or emphasize a vulnerability class, which becomes a hint the planner reads next round;
+   - ask it to test something specific now, which becomes a high-priority intent.
+
+   Answer approval prompts as they appear.
+4. **Collect the findings.** When the task ends, ask the main agent to review current findings, so every verified issue is recorded with its reproduction. **Extract from conversation** picks up anything it discussed but never recorded. Then generate the report.
+
+### Writing goals
+
+The goal decomposer turns your goal into the goals the planner works toward and the task is judged against. It follows these rules:
+
+- **A goal is a final, verifiable result.** Recon, scanning, analysis and attack steps are never goals. The decomposer will not invent goals you did not state.
+- **Independent outcomes become separate goals.** Name each one you care about.
+- **"Find vulnerabilities" can never be judged met.** A task with only that goal runs until its timeout, idle once the planner runs out of ideas.
+
+Weak: `Pentest the app and find vulnerabilities.`
+
+Better:
+
+- `Show whether a user in one organization can read or change another organization's data.`
+- `Show whether a logged-in user can make the server run code or reveal its secrets through any input.`
+
 ## More Screens
 
 | Dashboard | Tasks |
