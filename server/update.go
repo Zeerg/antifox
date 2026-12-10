@@ -32,8 +32,8 @@ var (
 	restartCh   = make(chan struct{})
 )
 
-// RestartRequested is closed when staging/rollback is ready and main should exit with
-// ExitRestart.
+// RestartRequested is closed when staging/rollback is ready, or a data reset was
+// requested, and main should exit with ExitRestart.
 func RestartRequested() <-chan struct{} { return restartCh }
 
 func requestRestart() { restartOnce.Do(func() { close(restartCh) }) }

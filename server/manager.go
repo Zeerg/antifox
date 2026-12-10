@@ -13,11 +13,13 @@ import (
 	"time"
 
 	"antifox/agent"
+	"antifox/config"
 	pgdb "antifox/db"
 	actool "antifox/engine/tool"
 	"antifox/enrich"
 	"antifox/guard"
 	"antifox/intercept"
+	"antifox/resetdata"
 	"antifox/traffic"
 )
 
@@ -141,6 +143,12 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Before the traffic store opens and tasks load: the reset deletes their files and rows.
+	skillDir, err := filepath.Abs(config.SkillDir(filepath.Join(dir, "skills")))
+	if err != nil {
+		return nil, err
+	}
+	resetdata.ApplyPending(pg, dir, skillDir)
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
 	// Load trusted reverse-proxy networks (default: loopback only). A proxy not on
 	// loopback must be declared via the auth.trusted_proxies setting, else its

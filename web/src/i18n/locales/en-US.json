@@ -1274,6 +1274,39 @@
       "desc": "The number of work agents running concurrently per task (default 3). Higher values mean more concurrent probing but higher cost. Changes <b>take effect for tasks started afterward</b>; running tasks are unaffected.",
       "errInvalid": "Concurrency must be an integer greater than 0",
       "saved": "Concurrent work agent count saved (takes effect for tasks started afterward)"
+    },
+    "resetData": {
+      "title": "Reset Engagement Data",
+      "desc": "Delete all tasks, findings, assets and other engagement data so agents start the next engagement with no prior context. Configuration is kept.",
+      "open": "Reset engagement data…",
+      "pending": "A reset is pending and runs the next time the server starts. If the server runs without a supervisor (for example dev.sh or go run), start it again to finish the reset.",
+      "lastFailed": "The last reset ({{at}}) failed. The database was not changed, but some files in the data directory may have been removed: {{msg}}",
+      "loadFailed": "Failed to load reset status: {{msg}}",
+      "dialogTitle": "Reset all engagement data?",
+      "warning": "The server restarts to perform the reset, and running tasks stop. This cannot be undone.",
+      "deletedHeading": "Deleted",
+      "deleted": {
+        "tasks": "Tasks, with their exploration graphs and activity",
+        "findings": "Findings, with enrichment, evidence screenshots and traffic links",
+        "assets": "Assets",
+        "companies": "Companies and scope",
+        "conversations": "Chat conversations",
+        "reports": "Generated reports",
+        "knowledge": "Task-scoped knowledge documents",
+        "traffic": "Recorded traffic",
+        "agentFiles": "Agent transcripts, worker long-term memory and other agent working files in the data directory"
+      },
+      "keptHeading": "Kept",
+      "kept": "Users and roles, LLM profiles, agents and prompts, skills, tools, MCP servers, intercept rules, report settings, templates and logos, the global knowledge base, system settings and the audit log.",
+      "notClearedHeading": "Not cleared",
+      "notCleared": "The Playwright browser profile (cookies and logins from browsing targets), backend logs, and any skills, tools or MCP servers that agents created.",
+      "typeToConfirm": "Type {{word}} to confirm",
+      "confirm": "Reset and restart",
+      "restarting": "Restarting and resetting…",
+      "requestFailed": "Failed to request the reset: {{msg}}",
+      "done": "Engagement data reset. Reloading…",
+      "failed": "Reset failed. The database was not changed, but some files in the data directory may have been removed: {{msg}}",
+      "timeout": "The server did not come back within 2 minutes. If it runs without a supervisor (for example dev.sh or go run), start it again to finish the reset. Otherwise check the backend logs."
     }
   },
   "logs": {

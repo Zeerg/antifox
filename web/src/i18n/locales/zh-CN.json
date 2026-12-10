@@ -1274,6 +1274,39 @@
       "desc": "每个任务并发运行的工作 agent 数量（默认 3）。数值越大并发探测越多、消耗也越高。修改后<b>对之后启动的任务生效</b>，正在运行的任务不受影响。",
       "errInvalid": "并发数必须是大于 0 的整数",
       "saved": "已保存并发工作 agent 数（对之后启动的任务生效）"
+    },
+    "resetData": {
+      "title": "重置项目数据",
+      "desc": "删除全部任务、发现、资产等项目数据，让 Agent 在下一个项目中不带任何既有上下文开始工作。配置会保留。",
+      "open": "重置项目数据…",
+      "pending": "已有一次重置待执行，将在服务下次启动时进行。如果服务没有在守护进程下运行（例如 dev.sh 或 go run），请重新启动服务以完成重置。",
+      "lastFailed": "上次重置（{{at}}）失败。数据库未改动，但数据目录中的部分文件可能已被删除：{{msg}}",
+      "loadFailed": "加载重置状态失败：{{msg}}",
+      "dialogTitle": "确定重置全部项目数据？",
+      "warning": "重置需要重启服务，正在运行的任务会停止。此操作无法撤销。",
+      "deletedHeading": "将删除",
+      "deleted": {
+        "tasks": "任务，及其探索图与活动记录",
+        "findings": "发现，及其富化信息、证据截图与流量关联",
+        "assets": "资产",
+        "companies": "企业及其范围",
+        "conversations": "对话",
+        "reports": "已生成的报告",
+        "knowledge": "任务级知识文档",
+        "traffic": "已录制的流量",
+        "agentFiles": "数据目录中的 Agent 会话转录、工作 agent 长期记忆及其他 Agent 工作文件"
+      },
+      "keptHeading": "将保留",
+      "kept": "用户与角色、LLM 配置、Agent 与提示词、Skill、工具、MCP 服务器、拦截规则、报告设置/模板/Logo、全局知识库、系统配置和审计日志。",
+      "notClearedHeading": "不会清除",
+      "notCleared": "Playwright 浏览器配置文件（浏览目标时留下的 Cookie 和登录状态）、后端日志，以及 Agent 自行创建的 Skill、工具或 MCP 服务器。",
+      "typeToConfirm": "输入 {{word}} 以确认",
+      "confirm": "重置并重启",
+      "restarting": "正在重启并重置…",
+      "requestFailed": "请求重置失败：{{msg}}",
+      "done": "项目数据已重置，正在刷新…",
+      "failed": "重置失败。数据库未改动，但数据目录中的部分文件可能已被删除：{{msg}}",
+      "timeout": "服务在 2 分钟内没有恢复。如果服务没有在守护进程下运行（例如 dev.sh 或 go run），请重新启动服务以完成重置；否则请检查后端日志。"
     }
   },
   "logs": {

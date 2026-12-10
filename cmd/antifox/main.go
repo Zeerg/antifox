@@ -132,7 +132,7 @@ func run() int {
 	case <-ctx.Done():
 		log.Println("shutting down...")
 	case <-server.RestartRequested():
-		log.Println("restarting to apply update (exit 75)...")
+		log.Println("restart requested (update or data reset), exiting 75...")
 		code = selfupdate.ExitRestart
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

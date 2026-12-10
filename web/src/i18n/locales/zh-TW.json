@@ -1274,6 +1274,39 @@
       "desc": "每個任務並行執行的工作 agent 數量（預設 3）。數值越大並行探測越多、消耗也越高。修改後<b>對之後啟動的任務生效</b>，正在執行的任務不受影響。",
       "errInvalid": "並行數必須是大於 0 的整數",
       "saved": "已儲存並行工作 agent 數（對之後啟動的任務生效）"
+    },
+    "resetData": {
+      "title": "重設專案資料",
+      "desc": "刪除全部任務、發現、資產等專案資料，讓 Agent 在下一個專案中不帶任何既有脈絡開始工作。配置會保留。",
+      "open": "重設專案資料…",
+      "pending": "已有一次重設待執行，將在服務下次啟動時進行。如果服務沒有在守護行程下執行（例如 dev.sh 或 go run），請重新啟動服務以完成重設。",
+      "lastFailed": "上次重設（{{at}}）失敗。資料庫未變更，但資料目錄中的部分檔案可能已被刪除：{{msg}}",
+      "loadFailed": "載入重設狀態失敗：{{msg}}",
+      "dialogTitle": "確定重設全部專案資料？",
+      "warning": "重設需要重啟服務，正在執行的任務會停止。此操作無法復原。",
+      "deletedHeading": "將刪除",
+      "deleted": {
+        "tasks": "任務，及其探索圖與活動記錄",
+        "findings": "發現，及其富化資訊、證據截圖與流量關聯",
+        "assets": "資產",
+        "companies": "企業及其範圍",
+        "conversations": "對話",
+        "reports": "已產生的報告",
+        "knowledge": "任務級知識文件",
+        "traffic": "已錄製的流量",
+        "agentFiles": "資料目錄中的 Agent 會話轉錄、工作 agent 長期記憶及其他 Agent 工作檔案"
+      },
+      "keptHeading": "將保留",
+      "kept": "使用者與角色、LLM 設定、Agent 與提示詞、Skill、工具、MCP 伺服器、攔截規則、報告設定/範本/Logo、全域知識庫、系統配置和稽核日誌。",
+      "notClearedHeading": "不會清除",
+      "notCleared": "Playwright 瀏覽器設定檔（瀏覽目標時留下的 Cookie 和登入狀態）、後端日誌，以及 Agent 自行建立的 Skill、工具或 MCP 伺服器。",
+      "typeToConfirm": "輸入 {{word}} 以確認",
+      "confirm": "重設並重啟",
+      "restarting": "正在重啟並重設…",
+      "requestFailed": "請求重設失敗：{{msg}}",
+      "done": "專案資料已重設，正在重新整理…",
+      "failed": "重設失敗。資料庫未變更，但資料目錄中的部分檔案可能已被刪除：{{msg}}",
+      "timeout": "服務在 2 分鐘內沒有恢復。如果服務沒有在守護行程下執行（例如 dev.sh 或 go run），請重新啟動服務以完成重設；否則請檢查後端日誌。"
     }
   },
   "logs": {

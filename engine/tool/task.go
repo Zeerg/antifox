@@ -164,7 +164,8 @@ type Manager struct {
 	sessSeq  int
 }
 
-func baseTaskDir() string { return filepath.Join(os.TempDir(), "norma") }
+// BaseTaskDir holds every session's background-task output, one dir per session id.
+func BaseTaskDir() string { return filepath.Join(os.TempDir(), "norma") }
 
 // NewManager creates the per-session task directory and garbage-collects stale
 // directories left by previous sessions.
@@ -172,11 +173,11 @@ func NewManager(sessionID string) (*Manager, error) {
 	if sessionID == "" {
 		sessionID = "default"
 	}
-	dir := filepath.Join(baseTaskDir(), sessionID, "tasks")
+	dir := filepath.Join(BaseTaskDir(), sessionID, "tasks")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	cleanStaleSessions(baseTaskDir(), sessionID)
+	cleanStaleSessions(BaseTaskDir(), sessionID)
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
 		tasks:      map[string]*Task{},
