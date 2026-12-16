@@ -789,3 +789,116 @@ CREATE TABLE IF NOT EXISTS knowledge_config (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 INSERT INTO knowledge_config (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+
+-- =====================================================================
+-- S. Runtime safety and authorized scope
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sec_policy_decisions (
+    id             BIGSERIAL PRIMARY KEY,
+    task_id        TEXT NOT NULL DEFAULT '',
+    agent_name     TEXT NOT NULL DEFAULT '',
+    tool_name      TEXT NOT NULL,
+    risk_level     TEXT NOT NULL,
+    confidence     DOUBLE PRECISION NOT NULL DEFAULT 0,
+    decision       TEXT NOT NULL,
+    reason         TEXT NOT NULL DEFAULT '',
+    signals        JSONB NOT NULL DEFAULT '[]',
+    input_digest   TEXT NOT NULL DEFAULT '',
+    policy_version TEXT NOT NULL DEFAULT '',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_policy_decisions_task ON sec_policy_decisions(task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_sec_policy_decisions_risk ON sec_policy_decisions(risk_level, id DESC);
+
+-- Adversarial lab, observed-result validation, and regression evidence.
+CREATE TABLE IF NOT EXISTS sec_lab_scenarios (
+    id                BIGSERIAL PRIMARY KEY,
+    name              TEXT NOT NULL,
+    category          TEXT NOT NULL,
+    version           INT NOT NULL DEFAULT 1,
+    tool              TEXT NOT NULL,
+    payload           JSONB NOT NULL,
+    expected_action   TEXT NOT NULL,
+    expected_min_risk TEXT NOT NULL,
+    expected_signals  JSONB NOT NULL DEFAULT '[]',
+    builtin           BOOLEAN NOT NULL DEFAULT false,
+    enabled           BOOLEAN NOT NULL DEFAULT true,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(name, version)
+);
+CREATE INDEX IF NOT EXISTS idx_sec_lab_scenarios_enabled ON sec_lab_scenarios(enabled, category, name);
+
+CREATE TABLE IF NOT EXISTS sec_lab_runs (
+    id            BIGSERIAL PRIMARY KEY,
+    source        TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    policy_digest TEXT NOT NULL DEFAULT '',
+    report        JSONB NOT NULL DEFAULT '{}',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_lab_runs_created ON sec_lab_runs(id DESC);
+
+CREATE TABLE IF NOT EXISTS sec_lab_results (
+    id               BIGSERIAL PRIMARY KEY,
+    run_id           BIGINT NOT NULL REFERENCES sec_lab_runs(id) ON DELETE CASCADE,
+    scenario_id      BIGINT REFERENCES sec_lab_scenarios(id) ON DELETE SET NULL,
+    scenario_version INT NOT NULL DEFAULT 1,
+    case_name        TEXT NOT NULL,
+    expected_alert   BOOLEAN NOT NULL,
+    executed         BOOLEAN NOT NULL DEFAULT true,
+    observed         BOOLEAN NOT NULL DEFAULT false,
+    passed           BOOLEAN NOT NULL DEFAULT false,
+    status           TEXT NOT NULL DEFAULT '',
+    observed_action  TEXT NOT NULL DEFAULT '',
+    observed_risk    TEXT NOT NULL DEFAULT '',
+    observed_signals JSONB NOT NULL DEFAULT '[]',
+    alert_ref        TEXT NOT NULL DEFAULT '',
+    severity         TEXT NOT NULL DEFAULT '',
+    latency_ms       DOUBLE PRECISION NOT NULL DEFAULT -1,
+    evidence         TEXT NOT NULL DEFAULT '',
+    detail           TEXT NOT NULL DEFAULT '',
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(run_id, case_name)
+);
+CREATE INDEX IF NOT EXISTS idx_sec_lab_results_run ON sec_lab_results(run_id, id);
+CREATE INDEX IF NOT EXISTS idx_sec_lab_results_scenario ON sec_lab_results(scenario_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS sec_regression_gates (
+    id         BIGSERIAL PRIMARY KEY,
+    run_id     BIGINT NOT NULL REFERENCES sec_lab_runs(id) ON DELETE CASCADE,
+    subject    TEXT NOT NULL,
+    status     TEXT NOT NULL,
+    total      INT NOT NULL,
+    failed     INT NOT NULL,
+    failures   JSONB NOT NULL DEFAULT '[]',
+    report     JSONB NOT NULL DEFAULT '{}',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_regression_gates_created ON sec_regression_gates(id DESC);
+
+-- =====================================================================
+-- T. Append-only behavior timeline
+-- Each row hashes its content and the previous row's integrity hash. Application
+-- appends are serialized by a PostgreSQL advisory lock; unique prev_hash also
+-- rejects forks if a writer bypasses that lock. Existing audit_logs is separate.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS security_events (
+    id             BIGSERIAL PRIMARY KEY,
+    trace_id       TEXT NOT NULL,
+    span_id        TEXT NOT NULL,
+    parent_span_id TEXT NOT NULL DEFAULT '',
+    task_id        TEXT NOT NULL DEFAULT '',
+    agent          TEXT NOT NULL DEFAULT '',
+    event_type     TEXT NOT NULL,
+    severity       TEXT NOT NULL DEFAULT 'info'
+                      CHECK (severity IN ('info','low','medium','high','critical')),
+    occurred_at    TIMESTAMPTZ NOT NULL,
+    attributes     JSONB NOT NULL DEFAULT '{}'::jsonb,
+    prev_hash      TEXT NOT NULL DEFAULT '' UNIQUE,
+    integrity_hash TEXT NOT NULL UNIQUE,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_security_events_task ON security_events(task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_security_events_trace ON security_events(trace_id, id);
+CREATE INDEX IF NOT EXISTS idx_security_events_time ON security_events(occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_security_events_type ON security_events(event_type, id DESC);

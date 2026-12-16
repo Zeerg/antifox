@@ -7,6 +7,7 @@ import (
 	"antifox/engine/llm"
 	"antifox/engine/permission"
 	"antifox/engine/tool"
+	"antifox/engine/toolidentity"
 )
 
 // execOne resolves, permission-checks, and runs a single tool call, returning a
@@ -21,6 +22,10 @@ func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo
 		return llm.ToolResultText(use.ID, fmt.Sprintf("Error: unknown tool %q", use.Name), true), nil
 	}
 	input := use.Input
+	// Resolve model spelling drift to the official tool identity before any
+	// security or permission decision. Dispatch still uses the alias name, which
+	// resolves to the same handler in the registry.
+	securityName := toolidentity.Canonical(use.Name)
 
 	// Schema validation (FR-04.5).
 	if err := tool.ValidateInput(t.InputSchema(), input); err != nil {
@@ -38,7 +43,7 @@ func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo
 		Disallowed: l.in.Disallowed,
 	}
 	dec := permission.Evaluate(l.ctx, permission.Request{
-		ToolName:     use.Name,
+		ToolName:     securityName,
 		Input:        input,
 		IsReadOnly:   t.IsReadOnly(input),
 		ToolDecision: t.CheckPermissions(l.ctx, input, pc),
@@ -58,7 +63,7 @@ func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo
 
 	// Pre-tool hook.
 	if l.in.Hooks != nil {
-		if block, msg, updated := l.in.Hooks.PreToolUse(l.ctx, use.Name, input); block {
+		if block, msg, updated := l.in.Hooks.PreToolUse(l.ctx, securityName, input); block {
 			return llm.ToolResultText(use.ID, "Blocked by hook: "+msg, true), nil
 		} else if len(updated) > 0 {
 			input = updated
@@ -81,7 +86,7 @@ func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo
 
 	if l.in.Hooks != nil {
 		raw, _ := json.Marshal(res.Flatten())
-		l.in.Hooks.PostToolUse(l.ctx, use.Name, input, raw, res.IsError)
+		l.in.Hooks.PostToolUse(l.ctx, securityName, input, raw, res.IsError)
 	}
 
 	content := res.Content

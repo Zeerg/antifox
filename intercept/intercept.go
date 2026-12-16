@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -67,6 +68,11 @@ func taskInfoFromCtx(ctx context.Context) (taskID, agentName string) {
 		return v.taskID, v.agentName
 	}
 	return "", ""
+}
+
+// TaskInfo exposes task metadata to the guard's risk and audit layers.
+func TaskInfo(ctx context.Context) (taskID, agentName string) {
+	return taskInfoFromCtx(ctx)
 }
 
 func taskEmitFromCtx(ctx context.Context) func(db.Activity) {
@@ -134,6 +140,39 @@ var defaultEnabledTools = []string{
 // first use.
 func New(d *db.DB) *Interceptor {
 	return &Interceptor{db: d, pending: newPendingManager()}
+}
+
+// NewSnapshot builds the same rule matcher over an immutable candidate policy.
+// It is intended for Guard.Assess dry runs; approval prompts never enter the
+// pending manager on that path. Invalid regexes retain the live matcher's skip
+// behavior, and rule ordering is identical to ListInterceptRules.
+func NewSnapshot(rules []db.InterceptRule, enabledTools []string) *Interceptor {
+	i := &Interceptor{pending: newPendingManager(), cached: []compiledRule{}, enabledTools: map[string]bool{}}
+	ordered := append([]db.InterceptRule(nil), rules...)
+	sort.SliceStable(ordered, func(a, b int) bool {
+		if ordered[a].Priority == ordered[b].Priority {
+			return ordered[a].ID < ordered[b].ID
+		}
+		return ordered[a].Priority > ordered[b].Priority
+	})
+	for _, rule := range ordered {
+		if !rule.Enabled {
+			continue
+		}
+		compiled := compiledRule{InterceptRule: rule}
+		if rule.MatchType == "regex" {
+			re, err := regexp.Compile(rule.Pattern)
+			if err != nil {
+				continue
+			}
+			compiled.re = re
+		}
+		i.cached = append(i.cached, compiled)
+	}
+	for _, name := range enabledTools {
+		i.enabledTools[name] = true
+	}
+	return i
 }
 
 // Invalidate clears the in-memory rule cache and the enabled-tools cache.

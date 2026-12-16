@@ -10,6 +10,9 @@ import (
 
 	"antifox/agent"
 	"antifox/db"
+	"antifox/engine/harness"
+	"antifox/intercept"
+	"antifox/security/audit"
 )
 
 // Task-level timeout coordinator (see the task-timeout design doc §4/§8.5).
@@ -211,9 +214,15 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 		Summary: fmt.Sprintf("task-timeout wrap-up · final judgment (round %d)", e.nextPlannerRound(t.ID))})
 	// standalone ctx (not on execCancel — pause/hard-cancel must not interrupt this last round), with Final injecting the task-timeout text.
 	fctx := e.clockCtx(ctx, t, true)
+	fctx = audit.WithSpan(fctx, audit.NewSpanID())
+	fctx = intercept.WithTaskContext(fctx, t.ID, "planner", emit)
 	e.incInflight(t.ID)
 	tTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, t.drainDone(), emit)
+	var plannerHooks harness.HookRunner
+	if t.Guard != nil {
+		plannerHooks = t.Guard.Hooks()
+	}
+	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, t.drainDone(), emit, plannerHooks)
 	e.decInflight(t.ID)
 	if err != nil {
 		log.Printf("[deadline] task %s final planning error: %v", t.ID, err)

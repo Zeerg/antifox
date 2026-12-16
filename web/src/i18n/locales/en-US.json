@@ -1294,7 +1294,10 @@
         "reports": "Generated reports",
         "knowledge": "Task-scoped knowledge documents",
         "traffic": "Recorded traffic",
-        "agentFiles": "Agent transcripts, worker long-term memory and other agent working files in the data directory"
+        "agentFiles": "Agent transcripts, worker long-term memory and other agent working files in the data directory",
+        "policyDecisions": "Runtime policy decision telemetry",
+        "labRuns": "Security lab validation runs",
+        "securityEvents": "Security behavior telemetry"
       },
       "keptHeading": "Kept",
       "kept": "Users and roles, LLM profiles, agents and prompts, skills, tools, MCP servers, intercept rules, report settings, templates and logos, the global knowledge base, system settings and the audit log.",

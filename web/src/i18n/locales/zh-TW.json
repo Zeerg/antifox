@@ -1294,7 +1294,10 @@
         "reports": "已產生的報告",
         "knowledge": "任務級知識文件",
         "traffic": "已錄製的流量",
-        "agentFiles": "資料目錄中的 Agent 會話轉錄、工作 agent 長期記憶及其他 Agent 工作檔案"
+        "agentFiles": "資料目錄中的 Agent 會話轉錄、工作 agent 長期記憶及其他 Agent 工作檔案",
+        "policyDecisions": "執行期政策決策記錄",
+        "labRuns": "安全實驗室驗證記錄",
+        "securityEvents": "安全行為遙測"
       },
       "keptHeading": "將保留",
       "kept": "使用者與角色、LLM 設定、Agent 與提示詞、Skill、工具、MCP 伺服器、攔截規則、報告設定/範本/Logo、全域知識庫、系統配置和稽核日誌。",

@@ -40,6 +40,11 @@ var engagementTruncate = []string{
 	"conversation_activities", "intercept_pending", "conversations",
 	"reports", "knowledge_retrieval_logs", "scheduler_state",
 	"assets", "company_scope",
+	// Engagement-produced security/observability data. These tables have no
+	// foreign keys, so they must be listed explicitly; otherwise old rows
+	// survive a reset and are misattributed when task/finding IDs restart.
+	"security_events", "sec_policy_decisions",
+	"sec_lab_results", "sec_regression_gates", "sec_lab_runs",
 }
 
 // engagementDelete lists tables that need DELETE in this order: tasks and
@@ -51,7 +56,10 @@ var engagementDelete = []string{"tasks", "explorations", "companies"}
 // confirmation dialog.
 func (d *DB) EngagementCounts() (map[string]int, error) {
 	out := map[string]int{}
-	for _, t := range []string{"tasks", "findings", "assets", "companies", "conversations", "reports"} {
+	for _, t := range []string{
+		"tasks", "findings", "assets", "companies", "conversations", "reports",
+		"security_events", "sec_policy_decisions", "sec_lab_runs",
+	} {
 		var n int
 		if err := d.QueryRow(`SELECT count(*) FROM ` + t).Scan(&n); err != nil {
 			return nil, err

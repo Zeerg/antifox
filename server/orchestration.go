@@ -12,6 +12,7 @@ import (
 	"antifox/agent"
 	"antifox/engine/permission"
 	actool "antifox/engine/tool"
+	"antifox/engine/toolidentity"
 	"antifox/traffic"
 )
 
@@ -55,7 +56,7 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	deferred := map[string][]string{}
 	rows, _ := s.m.pg.ListCustomTools()
 	for _, t := range rows {
-		if t.Deferred && t.Enabled {
+		if t.Deferred && t.Enabled && !toolidentity.IsReservedAlias(t.Key) {
 			deferred[t.Key] = t.Agents
 		}
 	}

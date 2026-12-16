@@ -13,6 +13,7 @@ import (
 	actool "antifox/engine/tool"
 	"antifox/engine/transcript"
 	"antifox/guard"
+	"antifox/intercept"
 )
 
 // ChatAgent is the generic, task-independent conversational runner behind the chat
@@ -143,6 +144,9 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// re-unlock skill-gated MCPs from prior Skill() calls in the reloaded history so
 	// revealed tools stay callable across the fresh session.
 	seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
+	// Chat has no task id, but guard/taint state still needs a stable
+	// per-conversation identity. Without this, tool-result taint was a no-op.
+	ctx = intercept.WithTaskContext(ctx, "chat:"+sessionID, agentKey, emit)
 	text, _, err := captureRunSession(ctx, s, message, func(r db.Activity) {
 		if emit != nil {
 			r.Worker = agentKey

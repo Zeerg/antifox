@@ -14,6 +14,7 @@ import (
 	"antifox/engine/harness"
 	"antifox/engine/llm"
 	"antifox/intercept"
+	"antifox/security/audit"
 )
 
 // model_error (provider/API failure: the LLM layer exhausted its transient
@@ -44,6 +45,7 @@ type Engine struct {
 	planner *agent.Planner
 	worker  *agent.Worker
 	started sync.Map // taskID -> bool, so Run is idempotent per task
+	traces  sync.Map // taskID -> behavior timeline trace ID for this process run
 	lastAct sync.Map // taskID -> int64 unix, last planner/worker activity (heartbeat)
 	paused  sync.Map // taskID -> bool, user-paused (planner + workers idle but loops alive)
 
@@ -90,6 +92,7 @@ func (e *Engine) nextPlannerRound(taskID string) int {
 // Pause stops a task: marks it paused AND cancels any in-flight planner/worker run
 // for it (a long worker.Execute would otherwise keep going until it finishes).
 func (e *Engine) Pause(taskID string) {
+	e.emitTaskLifecycle(e.auditContext(taskID), taskID, audit.TypeTaskPaused, nil)
 	e.paused.Store(taskID, true)
 	e.cancelExec(taskID)
 }
@@ -109,6 +112,7 @@ func (e *Engine) cancelExec(taskID string) {
 // it gets a fresh (uncancelled) context.
 func (e *Engine) Resume(t *Task) {
 	e.paused.Delete(t.ID)
+	e.emitTaskLifecycle(e.auditContext(t.ID), t.ID, audit.TypeTaskResumed, nil)
 	t.Notify()
 }
 
@@ -122,6 +126,7 @@ func (e *Engine) Rerun(ctx context.Context, t *Task) {
 	e.paused.Delete(t.ID)
 	e.Run(ctx, t)                      // start loops if not yet running this session; else nudge
 	e.startDeadlineCoordinator(ctx, t) // re-arm timeout timer (dedup-safe via coordStarted)
+	e.emitTaskLifecycle(e.auditContext(t.ID), t.ID, audit.TypeTaskResumed, map[string]any{"reason": "rerun"})
 	t.Notify()
 }
 
@@ -375,6 +380,10 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 		t.Notify() // already running — just nudge a planning round
 		return
 	}
+	traceID := audit.NewTraceID()
+	e.traces.Store(t.ID, traceID)
+	ctx = audit.WithTrace(ctx, traceID)
+	e.emitTaskStarted(ctx, t)
 	e.touch(t.ID)
 	go e.plannerLoop(ctx, t)
 	workers := e.m.Workers()
@@ -425,6 +434,8 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			e.touch(t.ID)
 			emit := func(r db.Activity) { e.emitActivity(t, r) }
 			ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; carries the task deadline
+			ectx = audit.WithSpan(ectx, audit.NewSpanID())
+			ectx = intercept.WithTaskContext(ectx, t.ID, "planner", emit)
 			log.Printf("[planner] task %s planning…", t.ID)
 			// round marker: each Plan() is one planner round; emit a boundary so the
 			// UI can separate rounds in the transcript (kind='round').
@@ -435,7 +446,11 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			doneIntents := t.drainDone()
 			e.incInflight(t.ID)
 			taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
-			met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, doneIntents, emit)
+			var plannerHooks harness.HookRunner
+			if t.Guard != nil {
+				plannerHooks = t.Guard.Hooks()
+			}
+			met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, doneIntents, emit, plannerHooks)
 			e.decInflight(t.ID)
 			switch {
 			case err != nil && ectx.Err() == nil:
@@ -515,6 +530,7 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 			a.NodeID, a.Worker = &nid, name
 			emit(a)
 		}
+		workCtx = audit.WithSpan(workCtx, audit.NewSpanID())
 		workCtx = intercept.WithTaskContext(workCtx, t.ID, fmt.Sprintf("%s · #%d", name, iid), taskEmit)
 		hooks := steerHooks{inner: t.Guard.Hooks(), drain: func() (string, bool) { return e.drainSteer(iid) }}
 		wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)

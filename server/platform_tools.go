@@ -10,6 +10,7 @@ import (
 
 	"antifox/db"
 	actool "antifox/engine/tool"
+	"antifox/engine/toolidentity"
 )
 
 // Platform-operation tools (for the built-in Auto agent): create/edit skills,
@@ -161,6 +162,9 @@ func (s *Server) toolCreateCustomTool() actool.CoreTool {
 			a.Key = strings.TrimSpace(a.Key)
 			if !reToolKey.MatchString(a.Key) {
 				return actool.Errorf("key must start lowercase and contain only lowercase letters/digits/underscores"), nil
+			}
+			if toolidentity.IsReservedAlias(a.Key) {
+				return actool.Errorf("key collides with a built-in tool alias; choose a distinct custom name"), nil
 			}
 			if a.Kind != "shell" && a.Kind != "command" && a.Kind != "script" && a.Kind != "http" {
 				return actool.Errorf("kind must be shell / command / script / http"), nil

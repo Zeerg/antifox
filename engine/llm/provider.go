@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
+
+	"antifox/security/policy"
 )
 
 // StreamEventType enumerates the normalized streaming events every adapter
@@ -120,7 +122,7 @@ func NewProvider(cfg Config) (Provider, error) {
 	switch cfg.Format {
 	case FormatAnthropic:
 		if cfg.APIKey == "" {
-			cfg.APIKey = os.Getenv("ANTHROPIC_API_KEY")
+			cfg.APIKey = policy.LookupNonEmpty("ANTHROPIC_API_KEY")
 		}
 		if cfg.BaseURL == "" {
 			cfg.BaseURL = envOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
@@ -131,7 +133,7 @@ func NewProvider(cfg Config) (Provider, error) {
 		return &anthropicProvider{cfg: cfg}, nil
 	case FormatOpenAI:
 		if cfg.APIKey == "" {
-			cfg.APIKey = os.Getenv("OPENAI_API_KEY")
+			cfg.APIKey = policy.LookupNonEmpty("OPENAI_API_KEY")
 		}
 		if cfg.BaseURL == "" {
 			cfg.BaseURL = envOr("OPENAI_BASE_URL", "https://api.openai.com/v1")
@@ -139,7 +141,7 @@ func NewProvider(cfg Config) (Provider, error) {
 		return &openaiProvider{cfg: cfg}, nil
 	case FormatOpenAIResponses:
 		if cfg.APIKey == "" {
-			cfg.APIKey = os.Getenv("OPENAI_API_KEY")
+			cfg.APIKey = policy.LookupNonEmpty("OPENAI_API_KEY")
 		}
 		if cfg.BaseURL == "" {
 			cfg.BaseURL = envOr("OPENAI_BASE_URL", "https://api.openai.com/v1")
