@@ -83,6 +83,8 @@ func seedEngagement(t *testing.T, d *DB) {
 	mustExec(t, d, `INSERT INTO knowledge_retrieval_logs(task_id, query) VALUES (40, 'xss')`)
 	mustExec(t, d, `INSERT INTO scheduler_state(key, value) VALUES ('last_finding_id', '1')`)
 	mustExec(t, d, `INSERT INTO agent_triggers(agent_key, last_fire) VALUES ('main', now())`)
+	mustExec(t, d, `INSERT INTO llm_usage(task_id,status) VALUES ('40','ok')`)
+	mustExec(t, d, `INSERT INTO llm_records(status) VALUES ('ok')`)
 	mustExec(t, d, `INSERT INTO security_events(trace_id,span_id,event_type,occurred_at,prev_hash,integrity_hash)
 		VALUES ('trace','span','tool.completed',now(),'prev','integrity')`)
 	mustExec(t, d, `INSERT INTO sec_policy_decisions(tool_name,risk_level,decision) VALUES ('Bash','low','allow')`)

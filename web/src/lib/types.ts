@@ -468,6 +468,18 @@ export interface UpdateProgress {
 }
 
 // ---- LLM config ----
+export interface LocalGateway {
+  id: string;
+  name: string;
+  format: "openai" | "anthropic";
+  base_url: string;
+  model_hint?: string;
+  docs_url?: string;
+  default_port: number;
+  detected: boolean;
+  model_count?: number;
+}
+
 export interface LLMProfile {
   id: string;
   name: string;
@@ -671,6 +683,7 @@ export interface InterceptRule {
   timeout_enabled: boolean;
   timeout_seconds: number;
   timeout_action: "deny" | "allow";
+  expires_at?: string | null;
   created_at: string;
   updated_at: string;
 }

@@ -10,6 +10,8 @@ export interface ResetDataStatus {
     companies: number;
     conversations: number;
     reports: number;
+    llm_usage?: number;
+    llm_records?: number;
     security_events?: number;
     sec_policy_decisions?: number;
     sec_lab_runs?: number;

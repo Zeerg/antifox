@@ -34,8 +34,9 @@ type State struct {
 // Open reports whether the breaker is currently open (profile should be skipped).
 func (s State) Open() bool { return time.Now().Before(s.OpenUntil) }
 
-// softTripAfter is how many consecutive TRANSIENT failures (429 / 5xx / network)
-// trip the breaker. Deterministic failures (no credit, bad key) trip on the first.
+// softTripAfter is the default number of consecutive TRANSIENT failures (429 /
+// 5xx / network) that trip the breaker. Deterministic failures (no credit, bad
+// key) trip on the first regardless. SetPolicy can override this threshold.
 const softTripAfter = 3
 
 // Registry holds the circuit-breaker state of every profile, keyed by profile id.
@@ -50,6 +51,43 @@ type Registry struct {
 	// restart. Both may be nil (no DB); both are called off the hot path.
 	persist func(id int64, st State)
 	forget  func(id int64)
+
+	// softTrip and cooldown are operator overrides. Zero preserves the historical
+	// threshold and cooldown ladder.
+	softTrip int
+	cooldown time.Duration
+}
+
+// SetPolicy configures circuit breaking without rebuilding the registry or
+// clearing learned health. softTrip is the consecutive-transient-failure
+// threshold: 0 uses the default, a negative value disables soft trips, and hard
+// failures still trip immediately. cooldown >0 replaces the default ladder with
+// a fixed window; 0 keeps the ladder.
+func (r *Registry) SetPolicy(softTrip int, cooldown time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.softTrip, r.cooldown = softTrip, cooldown
+}
+
+// tripAfter returns the effective soft-trip threshold. Zero means soft trips are
+// disabled. Callers hold r.mu.
+func (r *Registry) tripAfter() int {
+	if r.softTrip == 0 {
+		return softTripAfter
+	}
+	return max(r.softTrip, 0)
+}
+
+// coolFor returns the fixed override or the appropriate ladder rung. Callers
+// hold r.mu.
+func (r *Registry) coolFor(trips int) time.Duration {
+	if r.cooldown > 0 {
+		return r.cooldown
+	}
+	if trips-1 < len(backoff) {
+		return backoff[trips-1]
+	}
+	return backoff[len(backoff)-1]
 }
 
 // NewRegistry builds an empty registry. persist/forget may be nil.
@@ -109,13 +147,10 @@ func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 	st.Fails++
 	st.LastError = errMsg
 	st.LastAt = time.Now()
-	if hard || st.Fails >= softTripAfter {
+	threshold := r.tripAfter()
+	if hard || (threshold > 0 && st.Fails >= threshold) {
 		st.Trips++
-		d := backoff[len(backoff)-1]
-		if st.Trips-1 < len(backoff) {
-			d = backoff[st.Trips-1]
-		}
-		st.OpenUntil = time.Now().Add(d)
+		st.OpenUntil = time.Now().Add(r.coolFor(st.Trips))
 		st.Fails = 0 // counted into this trip; start fresh for the half-open probe
 		tripped = true
 	}

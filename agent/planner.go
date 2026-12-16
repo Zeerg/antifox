@@ -16,6 +16,7 @@ import (
 	actool "antifox/engine/tool"
 	"antifox/engine/transcript"
 	"antifox/intercept"
+	"antifox/llmrec"
 )
 
 // Planner is the event-driven LLM planner (docs §4.3): each time the asset or
@@ -179,6 +180,7 @@ func plannerSystem(goal, workDir string) string {
 // wakes). They are surfaced in the prompt so the planner focuses on the fresh
 // yields of what just finished.
 func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, doneIntents []int64, emit func(db.Activity), hookRunners ...harness.HookRunner) (met bool, reason string, err error) {
+	ctx = llmrec.WithTaskID(ctx, fmt.Sprintf("%d", taskID))
 	ctx = intercept.WithTaskContext(ctx, fmt.Sprintf("%d", taskID), "planner", emit)
 	tsx := NewToolSet(ts, "planner")
 	if as != nil {
@@ -267,6 +269,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		runCtx, cancel = context.WithTimeout(ctx, maxDur+settleHardGrace)
 		defer cancel()
 	}
+	runCtx = intercept.WithReviewContext(runCtx, p.workDir, intercept.ReviewBackground{})
 	_, _, err = captureRun(runCtx, opts, input,
 		func(r db.Activity) {
 			if emit != nil {

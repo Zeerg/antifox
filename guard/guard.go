@@ -244,6 +244,7 @@ func shellCommand(tool string, input []byte) string {
 
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) (result hook.Result) {
 	ev.ToolName = canonicalGuardTool(ev.ToolName)
+	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
 	cmd := shellCommand(ev.ToolName, ev.Input)
 	g.emitEvent(ctx, audit.TypeToolRequested, audit.SeverityInfo, ev.ToolName, map[string]any{
 		"command": cmd, "input_digest": digestBytes(ev.Input),
@@ -525,15 +526,31 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	}
 	dec, matched := g.interceptor.Match(ev.ToolName, ev.Input)
 	if !matched {
+		if judge, ok := g.interceptor.(interface {
+			Judge(context.Context, string, json.RawMessage) (intercept.Decision, bool)
+		}); ok {
+			dec, matched = judge.Judge(ctx, ev.ToolName, json.RawMessage(ev.Input))
+		}
+	}
+	if !matched {
 		return hook.Result{}
+	}
+	logDecision := func(status string) {
+		if logger, ok := g.interceptor.(interface {
+			Log(context.Context, int64, intercept.Decision, string, []byte, string)
+		}); ok {
+			logger.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, status)
+		}
 	}
 	switch dec.Action {
 	case "deny":
 		if state := assessmentStateFrom(ctx); state != nil {
 			state.interceptDeny = true
 		}
+		logDecision("denied")
 		return g.block(ev.ToolName, platformBlockMessage(dec.Message), shellCommand(ev.ToolName, ev.Input))
 	case "allow":
+		logDecision("allowed")
 		return hook.Result{}
 	case "ask":
 		if assessmentStateFrom(ctx) != nil {

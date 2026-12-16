@@ -7,6 +7,7 @@ import (
 
 	"antifox/agent"
 	"antifox/db"
+	"antifox/llmrec"
 )
 
 type goalSpec struct {
@@ -22,6 +23,7 @@ type goalSpec struct {
 // Returns the seeded specs so callers can emit activity records for them.
 // emit, when non-nil, is forwarded to DecomposeGoals so LLM steps are visible in the UI.
 func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity)) []goalSpec {
+	ctx = llmrec.WithWorker(llmrec.WithTaskID(ctx, t.ID), "goals")
 	// Use the SAME LLM the task runs on (its pinned profile, else the active profile),
 	// NOT agent.FromEnv() — the LLM is configured via the UI (DB profile), not env vars,
 	// so FromEnv returned empty and every task silently fell back to the crude rule

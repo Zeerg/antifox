@@ -991,6 +991,15 @@
     "new": "New",
     "newProfile": "New Profile",
     "newProfileDesc": "A new profile won't be activated automatically. Set it active in the list to enable it.",
+    "gateways": {
+      "title": "Local gateway preset",
+      "description": "Probe known loopback endpoints only; no API key is sent.",
+      "detect": "Detect",
+      "detectFailed": "Gateway detection failed: {{msg}}",
+      "select": "Select a gateway to prefill this profile",
+      "detected": "detected",
+      "notDetected": "not detected"
+    },
     "namePlaceholder": "e.g. OpenAI Production",
     "profileNamePlaceholder": "Profile name",
     "format": "Format",
@@ -1295,6 +1304,7 @@
         "knowledge": "Task-scoped knowledge documents",
         "traffic": "Recorded traffic",
         "agentFiles": "Agent transcripts, worker long-term memory and other agent working files in the data directory",
+        "llmUsage": "LLM usage and wire captures",
         "policyDecisions": "Runtime policy decision telemetry",
         "labRuns": "Security lab validation runs",
         "securityEvents": "Security behavior telemetry"

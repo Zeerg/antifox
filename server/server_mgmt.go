@@ -1676,25 +1676,38 @@ func (s *Server) pgLLMPoolStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.llmPoolStatus())
 }
 
-// pgSetLLMPool toggles the failover master switch, then rebuilds the running engine so
-// the active provider is (un)wrapped with the pool immediately.
+// pgSetLLMPool updates the failover switch and/or breaker policy, then rebuilds
+// the running engine so changes take effect immediately. Omitted fields stay
+// unchanged; an unset policy keeps the historical threshold and cooldown ladder.
 func (s *Server) pgSetLLMPool(w http.ResponseWriter, r *http.Request) {
 	if s.pg(w) == nil {
 		return
 	}
 	var body struct {
-		Enabled bool `json:"enabled"`
+		Enabled *bool         `json:"enabled"`
+		Breaker *db.RetryRule `json:"breaker"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := s.m.SetLLMPoolEnabled(body.Enabled); err != nil {
-		writeErr(w, 500, err.Error())
-		return
+	if body.Breaker != nil {
+		policy := s.retryPolicy()
+		policy.Breaker = *body.Breaker
+		if err := s.m.pg.SetLLMRetryPolicy(policy); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		s.applyRetryPolicy()
+	}
+	if body.Enabled != nil {
+		if err := s.m.SetLLMPoolEnabled(*body.Enabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
 	}
 	s.reapplyActiveProfile() // (un)wrap the active provider with the failover chain now
-	writeJSON(w, 200, map[string]any{"ok": true, "enabled": body.Enabled})
+	writeJSON(w, 200, map[string]any{"ok": true, "enabled": s.m.LLMPoolEnabled(), "breaker": s.retryPolicy().Breaker})
 }
 
 // pgResetLLMPool clears a tripped profile's breaker (profile_id=0 → clear all) — the

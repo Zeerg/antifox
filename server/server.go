@@ -25,6 +25,7 @@ import (
 	actool "antifox/engine/tool"
 	"antifox/engine/transcript"
 	"antifox/llmpool"
+	"antifox/llmrec"
 	"antifox/report"
 	"antifox/traffic"
 )
@@ -141,6 +142,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string) *Serv
 		enrichJobs: map[int64]*enrichJob{}, provCache: map[int64]llm.Provider{}}
 	s.loginLimiter = newLoginLimiter()
 	s.llmHealth = newLLMHealthRegistry(m.pg) // process-wide LLM circuit breaker (restores cooling windows)
+	s.wireInterceptReviewer()
+	s.applyRetryPolicy() // apply optional breaker overrides; zero values preserve historical defaults
 	// multi-user RBAC: first boot migrates the old single-user password into the built-in admin + seeds roles/permissions (idempotent).
 	s.bootstrapRBAC()
 	// built-in skill library: materializes the default skills embedded in the binary into skillDir (writes only when missing).
@@ -296,6 +299,8 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ReasoningEffort = p.ReasoningEffort
 	cfg.SessionHeaderKey = p.SessionHeaderKey
+	cfg.Recorder = llmrec.New(s.m.pg).WithAudit(s.m.audit)
+	cfg.ProfileName = p.Name
 	if cfg.APIKey == "" {
 		return cfg, false
 	}
@@ -404,6 +409,14 @@ func (s *Server) buildPlannerWorker(prov llm.Provider, cfg agent.Config) (*agent
 // applyLLM (re)builds the planner/worker/main-agent from cfg and installs them on
 // the running engine as the GLOBAL active pair. Safe to call at runtime (UI configures LLM).
 func (s *Server) applyLLM(cfg agent.Config) error {
+	if cfg.Recorder == nil && s.m != nil && s.m.pg != nil {
+		cfg.Recorder = llmrec.New(s.m.pg).WithAudit(s.m.audit)
+		if cfg.ProfileName == "" {
+			if profile, _ := s.m.pg.ActiveProfile(); profile != nil {
+				cfg.ProfileName = profile.Name
+			}
+		}
+	}
 	prov, err := cfg.NewProvider()
 	if err != nil {
 		return err
@@ -456,6 +469,8 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ReasoningEffort = p.ReasoningEffort
 	cfg.SessionHeaderKey = p.SessionHeaderKey
+	cfg.Recorder = llmrec.New(s.m.pg).WithAudit(s.m.audit)
+	cfg.ProfileName = p.Name
 	if cfg.APIKey == "" {
 		return cfg, false
 	}
@@ -609,6 +624,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm", s.getLLM)
 	mux.HandleFunc("POST /api/llm", s.setLLM)
 	mux.HandleFunc("POST /api/llm/test", s.testLLM)
+	mux.HandleFunc("GET /api/llm/gateways", s.localGateways)
 
 	// asset system
 	mux.HandleFunc("GET /api/assets", s.listAssets)
@@ -774,6 +790,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/visibility/skill/{name}", s.pgSkillVisibility)
 	mux.HandleFunc("POST /api/visibility/skill/toggle", s.pgToggleSkillVisibility)
 	// LLM multi-profile
+	mux.HandleFunc("GET /api/llm/usage", s.adminOnly(s.getLLMUsage))
+	mux.HandleFunc("GET /api/llm/records", s.adminOnly(s.getLLMRecords))
 	mux.HandleFunc("GET /api/llm/profiles", s.pgListProfiles)
 	mux.HandleFunc("POST /api/llm/profiles", s.pgSaveProfile)
 	mux.HandleFunc("DELETE /api/llm/profiles/{id}", s.pgDeleteProfile)
@@ -812,7 +830,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/intercept/rules/{id}/toggle", s.interceptToggleRule)
 	mux.HandleFunc("GET /api/intercept/pending", s.interceptListPending)
 	mux.HandleFunc("GET /api/intercept/pending/{id}", s.interceptGetOne)
+	mux.HandleFunc("GET /api/intercept/pending/{id}/execution", s.interceptExecution)
 	mux.HandleFunc("POST /api/intercept/pending/{id}/decide", s.interceptDecide)
+	mux.HandleFunc("GET /api/intercept/judge", s.interceptGetJudgeConfig)
+	mux.HandleFunc("PUT /api/intercept/judge", s.interceptSetJudgeConfig)
 	mux.HandleFunc("GET /api/intercept/history", s.interceptHistory)
 	mux.HandleFunc("GET /api/intercept/task/{taskID}", s.interceptListTaskItems)
 	mux.HandleFunc("GET /api/intercept/tool-config", s.interceptGetToolConfig)
@@ -1858,15 +1879,18 @@ func (s *Server) settingsPayload() map[string]any {
 	on, backend, braveKey, tavilyKey, proxy := s.m.WebSearch()
 	pyStored, _, _ := s.m.pg.GetSetting(settingPythonInterp)
 	return map[string]any{
-		"traffic_capture":    s.m.TrafficEnabled(),
-		"web_search_enabled": on,
-		"web_search_backend": backend,
-		"brave_key_set":      strings.TrimSpace(braveKey) != "",
-		"tavily_key_set":     strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":   proxy,                       // dedicated egress proxy (http/https/socks5), empty = direct
-		"global_proxy":       s.m.GlobalProxy(),           // global egress proxy: agent target traffic exits through it (as MITM upstream), empty = direct
-		"python_interpreter": strings.TrimSpace(pyStored), // user/auto-detected value (empty = detect at runtime)
-		"workers":            s.m.Workers(),               // concurrent worker agents (default 3); applies to tasks started later
+		"traffic_capture":       s.m.TrafficEnabled(),
+		"web_search_enabled":    on,
+		"web_search_backend":    backend,
+		"brave_key_set":         strings.TrimSpace(braveKey) != "",
+		"tavily_key_set":        strings.TrimSpace(tavilyKey) != "",
+		"web_search_proxy":      proxy,                       // dedicated egress proxy (http/https/socks5), empty = direct
+		"global_proxy":          s.m.GlobalProxy(),           // global egress proxy: agent target traffic exits through it (as MITM upstream), empty = direct
+		"python_interpreter":    strings.TrimSpace(pyStored), // user/auto-detected value (empty = detect at runtime)
+		"workers":               s.m.Workers(),               // concurrent worker agents (default 3); applies to tasks started later
+		"llm_record":            s.m.pg.GetBool("llm_record", false),
+		"llm_record_body_bytes": s.m.pg.GetInt("llm_record_body_bytes", llmrec.DefaultBodyLimit),
+		"llm_record_max_rows":   s.m.pg.GetInt("llm_record_max_rows", llmrec.DefaultMaxRows),
 	}
 }
 
@@ -1900,9 +1924,36 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		GlobalProxy      *string `json:"global_proxy"`       // global egress proxy (http/https/socks5); null = unchanged, "" = clear (direct)
 		PythonInterp     *string `json:"python_interpreter"` // python interpreter path for the custom script tool
 		Workers          *int    `json:"workers"`            // concurrent worker agents (>0); applies to tasks started later
+		LLMRecord        *bool   `json:"llm_record"`
+		LLMRecordBody    *int    `json:"llm_record_body_bytes"`
+		LLMRecordMaxRows *int    `json:"llm_record_max_rows"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	// Bound total raw-capture storage as well as per-row size: a body limit and
+	// a row limit are individually safe but their product can be unbounded.
+	llmBodyLimit := llmrec.DefaultBodyLimit
+	if v, ok, _ := s.m.pg.GetSetting("llm_record_body_bytes"); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			llmBodyLimit = n
+		}
+	}
+	llmMaxRows := llmrec.DefaultMaxRows
+	if v, ok, _ := s.m.pg.GetSetting("llm_record_max_rows"); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			llmMaxRows = n
+		}
+	}
+	if req.LLMRecordBody != nil {
+		llmBodyLimit = *req.LLMRecordBody
+	}
+	if req.LLMRecordMaxRows != nil {
+		llmMaxRows = *req.LLMRecordMaxRows
+	}
+	if int64(llmBodyLimit)*int64(llmMaxRows) > 512<<20 {
+		writeErr(w, 400, "llm raw-capture budget exceeds 512 MiB; reduce body bytes or row retention")
 		return
 	}
 	if req.Workers != nil {
@@ -1914,6 +1965,36 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if req.GlobalProxy != nil {
 		if err := s.m.SetGlobalProxy(*req.GlobalProxy); err != nil {
 			writeErr(w, 400, err.Error()) // invalid proxy URL/scheme
+			return
+		}
+	}
+	if req.LLMRecordBody != nil {
+		if *req.LLMRecordBody < llmrec.MinBodyLimit || *req.LLMRecordBody > llmrec.MaxBodyLimit {
+			writeErr(w, 400, "llm_record_body_bytes must be between 1024 and 4194304")
+			return
+		}
+		if err := s.m.pg.SetSetting("llm_record_body_bytes", strconv.Itoa(*req.LLMRecordBody)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.LLMRecordMaxRows != nil {
+		if *req.LLMRecordMaxRows < llmrec.MinMaxRows || *req.LLMRecordMaxRows > llmrec.MaxMaxRows {
+			writeErr(w, 400, "llm_record_max_rows must be between 1 and 100000")
+			return
+		}
+		if err := s.m.pg.SetSetting("llm_record_max_rows", strconv.Itoa(*req.LLMRecordMaxRows)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if err := s.m.pg.PruneLLMRecords(*req.LLMRecordMaxRows); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.LLMRecord != nil {
+		if err := s.m.pg.SetBool("llm_record", *req.LLMRecord); err != nil {
+			writeErr(w, 500, err.Error())
 			return
 		}
 	}

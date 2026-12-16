@@ -15,6 +15,8 @@ import (
 	"antifox/engine/permission"
 	actool "antifox/engine/tool"
 	"antifox/engine/transcript"
+	"antifox/intercept"
+	"antifox/llmrec"
 )
 
 // Worker is an LLM work agent (docs §4.4): it claims ONE intent, completes it
@@ -208,6 +210,7 @@ func renderWorkerGraphOverview(data map[string]any) string {
 // explored but persisted nothing isn't mistaken for done, and the engine can log
 // facts/assets/findings separately instead of lumping them under "facts").
 func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger) (harness.TerminalReason, WriteCounts, error) {
+	ctx = llmrec.WithTaskID(ctx, fmt.Sprintf("%d", taskID))
 	tsx := NewToolSet(ts, name)
 	tsx.SetTaskID(taskID)
 	tsx.SetTrafficResolver(w.trafficResolver)
@@ -316,6 +319,7 @@ func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.
 		runCtx, runCancel = context.WithTimeout(ctx, maxDur+settleHardGrace)
 		defer runCancel()
 	}
+	runCtx = intercept.WithReviewContext(runCtx, w.workDir, intercept.ReviewBackground{})
 	_, reason, err := captureRunSession(runCtx, s, input, emitWrap)
 	return reason, tsx.Writes(), err
 }

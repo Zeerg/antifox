@@ -12,6 +12,7 @@ import (
 	actool "antifox/engine/tool"
 	"antifox/engine/transcript"
 	"antifox/intercept"
+	"antifox/llmrec"
 )
 
 // MainAgent is the thin human-interface orchestrator (docs §4.2 / §7). The human
@@ -67,6 +68,7 @@ func mainAgentSystem(goal, workDir string) string {
 // text / result) so the main-agent session shows its work — exactly like the
 // worker/planner sessions — not just the final answer.
 func (m *MainAgent) Chat(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal, message string, emit func(db.Activity), notify func(), hookRunners ...harness.HookRunner) (string, error) {
+	ctx = llmrec.WithTaskID(ctx, fmt.Sprintf("%d", taskID))
 	ctx = intercept.WithTaskContext(ctx, fmt.Sprintf("%d", taskID), "mainagent", emit)
 	tsx := NewToolSet(ts, "human")
 	if as != nil {
@@ -122,6 +124,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, as *db.AssetStore, t
 	// C2: this session is fresh each turn; re-unlock skill-gated MCPs from prior
 	// Skill() calls in the reloaded history so revealed tools stay callable.
 	seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
+	ctx = intercept.WithReviewContext(ctx, m.workDir, intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: message})
 	text, _, err := captureRunSession(ctx, s, message, func(r db.Activity) {
 		if emit != nil {
 			r.Worker = "mainagent"

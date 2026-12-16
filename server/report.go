@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"antifox/db"
+	"antifox/llmrec"
 	"antifox/report"
 )
 
@@ -61,10 +62,12 @@ func (s *Server) generateReport(w http.ResponseWriter, r *http.Request) {
 		}()
 		var outPath string
 		var err error
+		reportCtx := llmrec.WithTaskID(s.ctx, taskID)
+		reportCtx = llmrec.WithWorker(reportCtx, "report")
 		if format == "md" || format == "markdown" {
-			outPath, err = report.GenerateMarkdownFile(s.ctx, s.m.pg, in, filepath.Join(s.dataDir, "reports"), taskID)
+			outPath, err = report.GenerateMarkdownFile(reportCtx, s.m.pg, in, filepath.Join(s.dataDir, "reports"), taskID)
 		} else {
-			outPath, err = report.GenerateDocx(s.ctx, s.m.pg, in, filepath.Join(s.dataDir, "reports"), taskID)
+			outPath, err = report.GenerateDocx(reportCtx, s.m.pg, in, filepath.Join(s.dataDir, "reports"), taskID)
 		}
 		s.reportMu.Lock()
 		if err != nil {

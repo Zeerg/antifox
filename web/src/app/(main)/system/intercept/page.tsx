@@ -97,6 +97,7 @@ type RuleForm = {
   timeout_enabled: boolean;
   timeout_seconds: number;
   timeout_action: "deny" | "allow";
+  expires_at: string | null;
 };
 
 const defaultForm = (): RuleForm => ({
@@ -111,6 +112,7 @@ const defaultForm = (): RuleForm => ({
   timeout_enabled: true,
   timeout_seconds: 60,
   timeout_action: "deny",
+  expires_at: null,
 });
 
 // ---- small components ----
@@ -200,7 +202,8 @@ export default function InterceptPage() {
       match_target: rule.match_target, match_type: rule.match_type,
       pattern: rule.pattern, action: rule.action, message: rule.message,
       timeout_enabled: rule.timeout_enabled, timeout_seconds: rule.timeout_seconds,
-      timeout_action: rule.timeout_action,
+      timeout_action: rule.timeout_action === "allow" ? "deny" : rule.timeout_action,
+      expires_at: rule.expires_at ?? null,
     });
     setRegexErr("");
     setOpen(true);
@@ -531,7 +534,6 @@ export default function InterceptPage() {
                         <SelectTrigger className="w-32"><SelectValue /></SelectTrigger>
                         <SelectContent>
                           <SelectItem value="deny">{tr("intercept.optTimeoutDeny")}</SelectItem>
-                          <SelectItem value="allow">{tr("intercept.optTimeoutAllow")}</SelectItem>
                         </SelectContent>
                       </Select>
                     </Field>
