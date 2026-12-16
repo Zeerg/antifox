@@ -973,6 +973,19 @@ FROM assets`
 
 // GetByIDs returns assets with the given ids (order preserved by id array order).
 func (s *AssetStore) GetByIDs(ids []int64) ([]*Asset, error) {
+	return s.getByIDs(ids, 0)
+}
+
+// GetByIDsInScope only returns assets associated with taskID. Missing and
+// out-of-task ids are indistinguishable to the caller, preventing scope drift by id.
+func (s *AssetStore) GetByIDsInScope(taskID int64, ids []int64) ([]*Asset, error) {
+	if taskID <= 0 {
+		return nil, fmt.Errorf("task scope id must be positive")
+	}
+	return s.getByIDs(ids, taskID)
+}
+
+func (s *AssetStore) getByIDs(ids []int64, taskID int64) ([]*Asset, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -982,7 +995,12 @@ func (s *AssetStore) GetByIDs(ids []int64) ([]*Asset, error) {
 		placeholders[i] = fmt.Sprintf("$%d", i+1)
 		args[i] = id
 	}
-	sql := assetSelectCols + " WHERE id IN (" + strings.Join(placeholders, ",") + ") ORDER BY last_seen DESC"
+	sql := assetSelectCols + " WHERE id IN (" + strings.Join(placeholders, ",") + ")"
+	if taskID > 0 {
+		args = append(args, taskID)
+		sql += " AND " + taskAssetScopeCondition(len(args))
+	}
+	sql += " ORDER BY last_seen DESC"
 	rows, err := s.db.Query(sql, args...)
 	if err != nil {
 		return nil, err

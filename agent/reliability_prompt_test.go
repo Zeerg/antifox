@@ -16,6 +16,16 @@ func TestReliabilityPromptDirectives(t *testing.T) {
 			prompt: plannerDefaultTmpl,
 			want:   []string{"Anti-stall hard floor", "frontier_open=0", "State=exhausted or blocked is NOT completion", "get_worker_output / get_worker_trace", "AT MOST ONE re-check"},
 		},
+		{
+			name:   "worker domain self-check and explicit negatives",
+			prompt: workerDefaultTmpl,
+			want:   []string{"Problem-domain self-check", "SAME asset", "Tested authorization", "may be treated as untested"},
+		},
+		{
+			name:   "solo problem-domain pass",
+			prompt: pentestDefaultTmpl,
+			want:   []string{"Problem-domain pass", "tested X; not found", "tested-clean from never-tested"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

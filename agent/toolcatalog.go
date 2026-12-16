@@ -48,7 +48,7 @@ func builtinToolsByAgent() map[string][]actool.CoreTool {
 		// auto binds finding-reporting + asset-management tools + knowledge search by
 		// default; other domain tools can be enabled in the UI as needed.
 		// New DBs are seeded here; old DBs are migrated by seedAutoDefaultBindings.
-		"auto": {ts.addFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies(), ts.searchKnowledge(), ts.listKnowledgeCategories()},
+		"auto": {ts.addFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.addTaskScope(), ts.listUntestedAssets(), ts.listCompanies(), ts.searchKnowledge(), ts.listKnowledgeCategories()},
 		// pentest (standalone pentest agent) binds by default: list assets / insert
 		// assets / report finding / list findings / list companies / knowledge search.
 		// New DBs are seeded here; old DBs are migrated by seedPentestDefaultBindings.

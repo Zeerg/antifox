@@ -78,7 +78,8 @@ ON CONFLICT (key) DO UPDATE
   SET description = EXCLUDED.description,
       schema      = EXCLUDED.schema,
       agents      = EXCLUDED.agents,
-      enabled     = true`, key, desc, schema, agents)
+      enabled     = true,
+      user_modified = false`, key, desc, schema, agents)
 	return err
 }
 
@@ -91,7 +92,8 @@ func (d *DB) RefreshToolDefaults(key, desc string, schema json.RawMessage) error
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
 	}
-	_, err := d.Exec(`UPDATE tools SET description=$2, schema=$3, updated_at=now() WHERE key=$1 AND system`, key, desc, schema)
+	_, err := d.Exec(`UPDATE tools SET description=$2, schema=$3, updated_at=now()
+		WHERE key=$1 AND system AND NOT user_modified`, key, desc, schema)
 	return err
 }
 
@@ -217,7 +219,7 @@ func (d *DB) UpdateTool(key, desc string, schema, agents json.RawMessage, enable
 		agents = json.RawMessage("[]")
 	}
 	_, err := d.Exec(`
-UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5 WHERE key=$1`,
+UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5, user_modified=true WHERE key=$1`,
 		key, desc, schema, agents, enabled)
 	return err
 }

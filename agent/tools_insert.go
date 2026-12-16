@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"net"
+	"net/url"
 	"strings"
 
 	"antifox/db"
@@ -67,6 +69,26 @@ type assetInputItem struct {
 	Params []map[string]any `json:"params"`
 }
 
+func assetInputTarget(item assetInputItem) db.AssetTarget {
+	target := db.AssetTarget{Domains: []string{item.Domain}, IPs: []string{item.IP, item.ServiceIP}, URLs: []string{item.URL}}
+	target.Domains = append(target.Domains, item.BoundDomains...)
+	for _, value := range item.RecordValue {
+		if net.ParseIP(value) != nil {
+			target.IPs = append(target.IPs, value)
+		} else {
+			target.Domains = append(target.Domains, value)
+		}
+	}
+	if u, err := url.Parse(item.URL); err == nil && u.Hostname() != "" {
+		if net.ParseIP(u.Hostname()) != nil {
+			target.IPs = append(target.IPs, u.Hostname())
+		} else {
+			target.Domains = append(target.Domains, u.Hostname())
+		}
+	}
+	return target
+}
+
 // insertAssets is the unified insert_assets agent tool.
 func (t *ToolSet) insertAssets() actool.CoreTool {
 	return writeTool(
@@ -83,7 +105,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			"auth/technologies/params are [append-merged] — they never overwrite existing values.\n"+
 			"Returns: {results:[{index,id,type}], errors:[{index,error}]}",
 		obj(map[string]any{
-			"task_id": intp("task id (optional, for the task_ids association)"),
+			"task_id": intp("task id association (accepted only when the tool has no bound task; task-bound agents always use their current task)"),
 			"assets": map[string]any{
 				"type":        "array",
 				"description": "asset array — each element is one asset record",
@@ -167,10 +189,25 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("invalid input: " + err.Error()), nil
 			}
-			// use ToolSet.taskID as fallback
-			taskID := a.TaskID
+			// A task-bound agent cannot select another task's rules or asset
+			// association. Explicit task_id is accepted only for server-level tools
+			// that have no bound task.
+			taskID := t.taskID
 			if taskID == 0 {
-				taskID = t.taskID
+				taskID = a.TaskID
+			}
+			// Carry existing task_ids linkage before this batch links new assets,
+			// so neither the batch nor its upsert side effects enter the ledger.
+			if err := t.as.CarryTaskLinkage(taskID); err != nil {
+				return actool.Errorf("asset scope gate failed closed; no assets were written: " + err.Error()), nil
+			}
+			targets := make([]db.AssetTarget, len(a.Assets))
+			for i, item := range a.Assets {
+				targets[i] = assetInputTarget(item)
+			}
+			rejected, err := t.as.CheckAssetTargetsIntercept(taskID, targets)
+			if err != nil {
+				return actool.Errorf("asset scope gate failed closed; no assets were written: " + err.Error()), nil
 			}
 
 			type result struct {
@@ -185,8 +222,13 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 
 			var results []result
 			var errs []errEntry
+			var scopePending []int
 
 			for i, item := range a.Assets {
+				if rejected[i] != "" {
+					errs = append(errs, errEntry{Index: i, Error: "asset scope gate rejected insertion: " + rejected[i]})
+					continue
+				}
 				typ := strings.TrimSpace(item.Type)
 				var id int64
 				var err error
@@ -278,12 +320,35 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				results = append(results, result{Index: i, ID: id, Type: typ})
 				t.writes.Assets++
 				t.anchorOwner(id)
+				// Only this top-level item enters auto scope. Assets derived inside
+				// upsert side effects deliberately do not widen task scope.
+				svcIP := item.ServiceIP
+				if svcIP == "" {
+					svcIP = item.IP
+				}
+				if err := t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP); err != nil {
+					errs = append(errs, errEntry{Index: i, Error: "scope bootstrap failed: " + err.Error()})
+					continue
+				}
+				if taskID > 0 {
+					hits, scopeErr := t.as.CheckAssetsIntercept(taskID, []int64{id})
+					if scopeErr != nil {
+						errs = append(errs, errEntry{Index: i, Error: "scope verification failed: " + scopeErr.Error()})
+					} else if len(hits) > 0 {
+						scopePending = append(scopePending, i)
+					}
+				}
 			}
 
-			return jsonResult(map[string]any{
+			out := map[string]any{
 				"results": results,
 				"errors":  errs,
-			})
+			}
+			if len(scopePending) > 0 {
+				out["scope_pending"] = scopePending
+				out["scope_message"] = "additional targets require operator scope approval; use the task scope API or add them before the first target"
+			}
+			return jsonResult(out)
 		},
 	)
 }
@@ -343,7 +408,7 @@ func (t *ToolSet) addCompanyScope() actool.CoreTool {
 func (t *ToolSet) listAssets() actool.CoreTool {
 	return readTool(
 		"list_assets",
-		"Query the asset store. Supports DSL expression search, direct fetch by id/ids, and paging.\n"+
+		"Query assets associated with the current task (or the global store when no task is bound). Supports DSL expression search, direct fetch by id/ids, and paging. Direct ids and every DSL branch are task-scoped and cannot read another task's assets.\n"+
 			"DSL syntax: field=value fuzzy (ILIKE) | field==value exact | field!=value exclusion | port>80 numeric comparison | bare word = full-text fuzzy.\n"+
 			"Logic: AND / OR keywords (AND binds tighter than OR), parentheses for grouping.\n"+
 			"Asset type is filtered by the separate type parameter — there is no type field in the DSL.\n"+
@@ -397,10 +462,16 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 			var assets []*db.Asset
 			var err error
 			switch {
+			case a.ID > 0 && t.taskID > 0:
+				assets, err = t.as.GetByIDsInScope(t.taskID, []int64{a.ID})
 			case a.ID > 0:
 				assets, err = t.as.GetByIDs([]int64{a.ID})
+			case len(a.IDs) > 0 && t.taskID > 0:
+				assets, err = t.as.GetByIDsInScope(t.taskID, a.IDs)
 			case len(a.IDs) > 0:
 				assets, err = t.as.GetByIDs(a.IDs)
+			case a.DSL != "" && t.taskID > 0:
+				assets, err = t.as.QueryDSLInScope(t.taskID, a.DSL, a.Type, a.Limit, a.Offset)
 			case a.DSL != "":
 				assets, err = t.as.QueryDSL(a.DSL, a.Type, a.Limit, a.Offset)
 			default:
@@ -477,7 +548,7 @@ func splitLines(s string) []string {
 // WorkerTools returns the tool set for a work agent.
 func (t *ToolSet) WorkerTools() []actool.CoreTool {
 	return []actool.CoreTool{
-		t.listFindings(), t.listFacts(), t.nodeDetail(),
+		t.listFindings(), t.listFacts(), t.nodeDetail(), t.expandDigest(),
 		t.addFinding(), t.recordFact(),
 		// cross-work retrieval
 		t.searchAllWorkerTraces(), t.listWorkerTraces(), t.getWorkerTrace(),
@@ -491,10 +562,10 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 // MainAgentTools returns the human-interface tool set.
 func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 	return []actool.CoreTool{
-		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
+		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(), t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.addHint(), t.addIntent(),
 		// asset management (handlers guard nil store internally)
-		t.insertAssets(), t.addCompanyScope(), t.listAssets(),
+		t.insertAssets(), t.addCompanyScope(), t.listAssets(), t.addTaskScope(), t.listUntestedAssets(),
 		// knowledge base (global + this task)
 		t.searchKnowledge(), t.listKnowledgeCategories(),
 	}

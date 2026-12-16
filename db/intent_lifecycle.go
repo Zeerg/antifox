@@ -47,6 +47,37 @@ SET state='deleted', delete_reason=$3, completed_at=now(), content_version=conte
 WHERE id=$1 AND exploration_id=$2`, id, s.expID, reason); err != nil {
 		return "", fmt.Errorf("soft delete intent %d: %w", id, err)
 	}
+	// A deleted member must not stay hidden behind a derived digest until
+	// the next major compaction.
+	digestRows, err := tx.Query(`SELECT DISTINCT src_id FROM exploration_edges
+		WHERE exploration_id=$1 AND rel=$2 AND dst_id=$3`, s.expID, RelCovers, id)
+	if err != nil {
+		return "", fmt.Errorf("find digests for soft-deleted intent %d: %w", id, err)
+	}
+	var digestIDs []int64
+	for digestRows.Next() {
+		var digestID int64
+		if err := digestRows.Scan(&digestID); err != nil {
+			digestRows.Close()
+			return "", err
+		}
+		digestIDs = append(digestIDs, digestID)
+	}
+	digestRows.Close()
+	if err := digestRows.Err(); err != nil {
+		return "", err
+	}
+	for _, digestID := range digestIDs {
+		if _, err := tx.Exec(`DELETE FROM exploration_edges
+			WHERE exploration_id=$1 AND src_id=$2 AND rel=$3`, s.expID, digestID, RelCovers); err != nil {
+			return "", fmt.Errorf("remove covers for digest %d: %w", digestID, err)
+		}
+		if _, err := tx.Exec(`UPDATE exploration_nodes SET state=$1
+			WHERE id=$2 AND exploration_id=$3 AND kind=$4`, StateDigestSuperseded, digestID, s.expID, KindDigest); err != nil {
+			return "", fmt.Errorf("supersede digest %d: %w", digestID, err)
+		}
+	}
+
 	var summary string
 	var payload map[string]any
 	if json.Unmarshal(rawPayload, &payload) == nil {
@@ -115,6 +146,9 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, id, s.expID).Sc
 		if err := erows.Scan(&src, &rel, &dst); err != nil {
 			erows.Close()
 			return out, err
+		}
+		if rel == RelCovers {
+			continue
 		}
 		parentsOf[dst] = append(parentsOf[dst], src)
 		if rel == RelYields || rel == RelDerivedFrom {
@@ -201,6 +235,38 @@ VALUES ($1,'token-ledger','result',$2,$3,$4,$5,$6,$7)`,
 		}
 		if _, err := tx.Exec(`DELETE FROM findings WHERE node_id=$1`, findingID); err != nil {
 			return out, fmt.Errorf("delete standalone finding for node %d: %w", findingID, err)
+		}
+	}
+
+	// Retire derived digest views that referenced any removed member. Their
+	// payload remains for historical inspection, but they no longer hide or
+	// claim membership of deleted canonical nodes.
+	digestRows, err := tx.Query(`SELECT DISTINCT src_id FROM exploration_edges
+		WHERE exploration_id=$1 AND rel=$2 AND dst_id=ANY($3)`, s.expID, RelCovers, ids)
+	if err != nil {
+		return out, fmt.Errorf("find digests for intent %d cleanup: %w", id, err)
+	}
+	var digestIDs []int64
+	for digestRows.Next() {
+		var digestID int64
+		if err := digestRows.Scan(&digestID); err != nil {
+			digestRows.Close()
+			return out, err
+		}
+		digestIDs = append(digestIDs, digestID)
+	}
+	digestRows.Close()
+	if err := digestRows.Err(); err != nil {
+		return out, err
+	}
+	for _, digestID := range digestIDs {
+		if _, err := tx.Exec(`DELETE FROM exploration_edges
+			WHERE exploration_id=$1 AND src_id=$2 AND rel=$3`, s.expID, digestID, RelCovers); err != nil {
+			return out, fmt.Errorf("remove covers for digest %d: %w", digestID, err)
+		}
+		if _, err := tx.Exec(`UPDATE exploration_nodes SET state=$1
+			WHERE id=$2 AND exploration_id=$3 AND kind=$4`, StateDigestSuperseded, digestID, s.expID, KindDigest); err != nil {
+			return out, fmt.Errorf("supersede digest %d: %w", digestID, err)
 		}
 	}
 

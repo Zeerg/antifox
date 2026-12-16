@@ -59,6 +59,9 @@ type Task struct {
 	// synchronized because API reconfiguration races the planner loop and JSON DTOs.
 	heartbeatMu          sync.RWMutex
 	planHeartbeatSeconds int
+	// coverageRequired mirrors tasks.coverage_required for DTOs; the DB is the
+	// source of truth for the coverage backstop.
+	CoverageRequired bool
 	// Truthful lifecycle fields mirrored from the persisted task row. The DB is
 	// the source of truth; these keep raw task JSON and DTOs consistent without
 	// a reload.
@@ -693,10 +696,11 @@ func (m *Manager) taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore) *Task 
 		TimeoutSeconds: pt.TimeoutSeconds, FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Egress: pt.Egress,
 		Store:  store, Guard: m.newGuard(m.interceptor), notify: make(chan struct{}, 1), heartbeatConfig: make(chan struct{}, 1),
-		StartedAt:       pt.StartedAt,
-		HeartbeatAt:     pt.HeartbeatAt,
-		RunToken:        pt.RunToken,
-		LifecycleReason: pt.LifecycleReason,
+		CoverageRequired: pt.CoverageRequired,
+		StartedAt:        pt.StartedAt,
+		HeartbeatAt:      pt.HeartbeatAt,
+		RunToken:         pt.RunToken,
+		LifecycleReason:  pt.LifecycleReason,
 	}
 	t.setHeartbeatSeconds(pt.PlanHeartbeatSeconds)
 	return t

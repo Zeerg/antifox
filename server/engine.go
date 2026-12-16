@@ -1207,11 +1207,19 @@ func (e *Engine) performPlannerRound(ctx context.Context, t *Task, source string
 		// blocked).
 		e.cancelExec(t.ID, agent.AbortGoalMet)
 	default:
-		// Cancellation/pause/quarantine is not a completed planning round.
+		// Cancellation/pause/quarantine is not a completed planning round;
+		// never mutate the graph after the execution context has been fenced.
 		if err != nil || ectx.Err() != nil {
 			t.restoreTriggers(triggers)
 			log.Printf("[planner] task %s planning round canceled: %v", t.ID, context.Cause(ectx))
 			break
+		}
+		// If the model ended an unmet, drained round without work, turn the
+		// measured coverage gap into concrete work instead of silently stalling.
+		if intentID, coverageErr := agent.EnsureCoverageIntent(e.m.assets, t.Store, taskIDInt); coverageErr != nil {
+			log.Printf("[planner] task %s coverage backstop failed: %v", t.ID, coverageErr)
+		} else if intentID > 0 {
+			log.Printf("[planner] task %s coverage backstop created intent #%d", t.ID, intentID)
 		}
 		log.Printf("[planner] task %s planning done", t.ID)
 	}

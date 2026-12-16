@@ -27,6 +27,9 @@ type Task struct {
 	// PlanHeartbeatSeconds enables timer-driven planner rounds when positive.
 	// Zero (the default) disables heartbeat LLM calls.
 	PlanHeartbeatSeconds int `json:"plan_heartbeat_seconds"`
+	// CoverageRequired lets idle planner rounds dispatch gap intents from the
+	// scoped problem-domain ledger. False (the default) keeps coverage advisory.
+	CoverageRequired bool `json:"coverage_required"`
 	// Truthful execution lifecycle fields (see task_lifecycle.go).
 	StartedAt       *time.Time `json:"started_at,omitempty"`
 	HeartbeatAt     *time.Time `json:"heartbeat_at,omitempty"`
@@ -80,11 +83,11 @@ RETURNING id, status, paused, created_at`, name, description, goal, expID, llmPr
 	return t, tx.Commit()
 }
 
-const taskCols = `id, description, goal, exploration_id, status, paused, llm_profile_id, COALESCE(parent_ref,''), created_at, completed_at, COALESCE(timeout_seconds,0), first_run_at, deadline_at, COALESCE(name,''), COALESCE(egress,''), COALESCE(plan_heartbeat_seconds,0), started_at, heartbeat_at, COALESCE(run_token,''), COALESCE(lifecycle_reason,'')`
+const taskCols = `id, description, goal, exploration_id, status, paused, llm_profile_id, COALESCE(parent_ref,''), created_at, completed_at, COALESCE(timeout_seconds,0), first_run_at, deadline_at, COALESCE(name,''), COALESCE(egress,''), COALESCE(plan_heartbeat_seconds,0), COALESCE(coverage_required,false), started_at, heartbeat_at, COALESCE(run_token,''), COALESCE(lifecycle_reason,'')`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.LLMProfileID, &t.ParentRef, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.FirstRunAt, &t.DeadlineAt, &t.Name, &t.Egress, &t.PlanHeartbeatSeconds, &t.StartedAt, &t.HeartbeatAt, &t.RunToken, &t.LifecycleReason); err != nil {
+	if err := sc.Scan(&t.ID, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.LLMProfileID, &t.ParentRef, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.FirstRunAt, &t.DeadlineAt, &t.Name, &t.Egress, &t.PlanHeartbeatSeconds, &t.CoverageRequired, &t.StartedAt, &t.HeartbeatAt, &t.RunToken, &t.LifecycleReason); err != nil {
 		return nil, err
 	}
 	return &t, nil
@@ -219,6 +222,20 @@ func (d *DB) SetPlanHeartbeatSeconds(id int64, seconds int) error {
 	}
 	_, err := d.Exec(`UPDATE tasks SET plan_heartbeat_seconds=$2 WHERE id=$1`, id, seconds)
 	return err
+}
+
+// SetCoverageRequired controls whether idle planner rounds dispatch coverage
+// gap intents. Advisory coverage remains visible either way.
+func (d *DB) SetCoverageRequired(id int64, required bool) error {
+	_, err := d.Exec(`UPDATE tasks SET coverage_required=$2 WHERE id=$1`, id, required)
+	return err
+}
+
+// TaskCoverageRequired reports whether the task opted into strict coverage.
+func (s *AssetStore) TaskCoverageRequired(taskID int64) (bool, error) {
+	var required bool
+	err := s.db.QueryRow(`SELECT COALESCE(coverage_required,false) FROM tasks WHERE id=$1`, taskID).Scan(&required)
+	return required, err
 }
 
 // DeleteTask hard-deletes a task and its exploration subgraph (nodes/edges/

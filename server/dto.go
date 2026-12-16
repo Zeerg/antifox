@@ -29,24 +29,25 @@ func rawString(raw json.RawMessage) string {
 
 // ---- Task (frontend "Task") ---- created_at as RFC3339, plus a derived status.
 type TaskDTO struct {
-	ID             string        `json:"id"`
-	ExplorationID  int64         `json:"exploration_id"`
-	Name           string        `json:"name"` // short task name/goal; empty = falls back to #id·description
-	Description    string        `json:"description"`
-	Goal           string        `json:"goal"`
-	Status         string        `json:"status"` // created | running | paused | interrupted | awaiting_acknowledgement | done | failed | timeout
-	CreatedAt      string        `json:"created_at"`
-	CreatedUnix    int64         `json:"created_unix"`       // created_at as unix seconds (for run-duration calc)
-	CompletedAt    string        `json:"completed_at"`       // RFC3339 finish time (terminal); "" if unfinished
-	CompletedUnix  int64         `json:"completed_unix"`     // completed_at as unix seconds (0 if unfinished)
-	LastActivity   int64         `json:"last_activity_unix"` // unix seconds of the last activity (0 if none)
-	Paused         bool          `json:"paused"`
-	Tokens         TokenTotalDTO `json:"tokens"` // whole-task token consumption
-	GoalsTotal     int           `json:"goals_total"`
-	GoalsMet       int           `json:"goals_met"`
-	LLMProfileID   *int64        `json:"llm_profile_id,omitempty"` // LLM profile used for this task; nil = default
-	TimeoutSeconds int           `json:"timeout_seconds"`          // task-level timeout (seconds); 0 = unlimited. Used to backfill the edit form.
-	Egress         string        `json:"egress,omitempty"`         // egress proxy: '' = follow global | 'direct' = direct | 'proxy' = global proxy
+	ID               string        `json:"id"`
+	ExplorationID    int64         `json:"exploration_id"`
+	Name             string        `json:"name"` // short task name/goal; empty = falls back to #id·description
+	Description      string        `json:"description"`
+	Goal             string        `json:"goal"`
+	Status           string        `json:"status"` // created | running | paused | interrupted | awaiting_acknowledgement | done | failed | timeout
+	CreatedAt        string        `json:"created_at"`
+	CreatedUnix      int64         `json:"created_unix"`       // created_at as unix seconds (for run-duration calc)
+	CompletedAt      string        `json:"completed_at"`       // RFC3339 finish time (terminal); "" if unfinished
+	CompletedUnix    int64         `json:"completed_unix"`     // completed_at as unix seconds (0 if unfinished)
+	LastActivity     int64         `json:"last_activity_unix"` // unix seconds of the last activity (0 if none)
+	Paused           bool          `json:"paused"`
+	Tokens           TokenTotalDTO `json:"tokens"` // whole-task token consumption
+	GoalsTotal       int           `json:"goals_total"`
+	GoalsMet         int           `json:"goals_met"`
+	LLMProfileID     *int64        `json:"llm_profile_id,omitempty"` // LLM profile used for this task; nil = default
+	TimeoutSeconds   int           `json:"timeout_seconds"`          // task-level timeout (seconds); 0 = unlimited. Used to backfill the edit form.
+	Egress           string        `json:"egress,omitempty"`         // egress proxy: '' = follow global | 'direct' = direct | 'proxy' = global proxy
+	CoverageRequired bool          `json:"coverage_required"`        // idle rounds dispatch coverage gap intents
 	// Truthful persisted lifecycle fields (additive).
 	StartedAt       string `json:"started_at,omitempty"`
 	HeartbeatAt     string `json:"heartbeat_at,omitempty"`
@@ -72,21 +73,22 @@ func tokenTotalDTO(u db.TokenUsage) TokenTotalDTO {
 
 func taskDTO(t *Task, status string) TaskDTO {
 	dto := TaskDTO{
-		ID:              t.ID,
-		ExplorationID:   t.ExpID,
-		Name:            t.Name,
-		Description:     t.Description,
-		Goal:            t.Goal,
-		Status:          status,
-		CreatedAt:       rfc3339(time.Unix(t.CreatedAt, 0)),
-		CreatedUnix:     t.CreatedAt,
-		CompletedAt:     completedRFC(t.CompletedAt),
-		CompletedUnix:   t.CompletedAt,
-		Paused:          t.isPaused(),
-		LLMProfileID:    t.LLMProfileID,
-		TimeoutSeconds:  t.TimeoutSeconds,
-		Egress:          t.Egress,
-		LifecycleReason: t.LifecycleReason,
+		ID:               t.ID,
+		ExplorationID:    t.ExpID,
+		Name:             t.Name,
+		Description:      t.Description,
+		Goal:             t.Goal,
+		Status:           status,
+		CreatedAt:        rfc3339(time.Unix(t.CreatedAt, 0)),
+		CreatedUnix:      t.CreatedAt,
+		CompletedAt:      completedRFC(t.CompletedAt),
+		CompletedUnix:    t.CompletedAt,
+		Paused:           t.isPaused(),
+		LLMProfileID:     t.LLMProfileID,
+		TimeoutSeconds:   t.TimeoutSeconds,
+		Egress:           t.Egress,
+		CoverageRequired: t.CoverageRequired,
+		LifecycleReason:  t.LifecycleReason,
 	}
 	if t.StartedAt != nil {
 		dto.StartedAt = rfc3339(*t.StartedAt)

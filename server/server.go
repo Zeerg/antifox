@@ -429,6 +429,7 @@ func (s *Server) buildPlannerWorker(prov llm.Provider, cfg agent.Config) (*agent
 	wk.SetMemory(memory.NewStore(filepath.Join(s.m.dir, "memory")))
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	pl := agent.NewPlanner(plProv, plCfg.Model, s.m.dir, tx, plCfg.CompactionWindow(), s.agentMaxTurns("planner"))
+	pl.SetCompactor(agent.NewCompactor(plProv, plCfg.Model))
 	pl.SetKillWork(s.engine.KillWork)               // planner kill_work → terminate a running work
 	pl.SetSteerWork(s.engine.SteerWork)             // planner steer_work → inject mid-run course-correction
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert()) // WebFetch through the recording proxy
@@ -652,10 +653,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks", s.listTasks)
 	mux.HandleFunc("POST /api/tasks", s.createTask)
 	mux.HandleFunc("GET /api/tasks/{id}", s.getTask)
+	mux.HandleFunc("GET /api/tasks/{id}/scope", s.taskScopeList)
+	mux.HandleFunc("POST /api/tasks/{id}/scope", s.taskScopeAdd)
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.control)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/control", s.controlIntent)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/messages", s.sendWorkerMessage)
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.editTask)
+	mux.HandleFunc("GET /api/tasks/{id}/intercept-rules", s.taskInterceptListRules)
+	mux.HandleFunc("POST /api/tasks/{id}/intercept-rules", s.taskInterceptCreateRule)
+	mux.HandleFunc("PUT /api/tasks/{id}/intercept-rules/{rid}", s.taskInterceptUpdateRule)
+	mux.HandleFunc("DELETE /api/tasks/{id}/intercept-rules/{rid}", s.taskInterceptDeleteRule)
 	mux.HandleFunc("POST /api/active", s.setActive)
 
 	mux.HandleFunc("GET /api/llm", s.getLLM)
@@ -668,6 +675,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/assets/counts", s.assetCounts)
 	mux.HandleFunc("POST /api/assets", s.insertAssets)
 	mux.HandleFunc("DELETE /api/assets", s.deleteAssets)
+	mux.HandleFunc("GET /api/assets/intercept/rules", s.assetInterceptListRules)
+	mux.HandleFunc("POST /api/assets/intercept/rules", s.assetInterceptCreateRule)
+	mux.HandleFunc("PUT /api/assets/intercept/rules/{id}", s.assetInterceptUpdateRule)
+	mux.HandleFunc("DELETE /api/assets/intercept/rules/{id}", s.assetInterceptDeleteRule)
 
 	// company system
 	mux.HandleFunc("GET /api/companies", s.listCompanies)
@@ -1084,6 +1095,7 @@ type editTaskReq struct {
 	LLMProfileID         *int64 `json:"llm_profile_id,omitempty"`
 	Egress               string `json:"egress"`
 	PlanHeartbeatSeconds *int   `json:"plan_heartbeat_seconds,omitempty"`
+	CoverageRequired     *bool  `json:"coverage_required,omitempty"`
 }
 
 // editTask edits a task's fields in place (no delete-recreate). name/timeout/LLM take effect
@@ -1119,6 +1131,14 @@ func (s *Server) editTask(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
+	}
+	if req.CoverageRequired != nil {
+		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+		if err := s.m.pg.SetCoverageRequired(taskID, *req.CoverageRequired); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		t.CoverageRequired = *req.CoverageRequired
 	}
 	log.Printf("[task] #%s edited", t.ID)
 	writeJSON(w, 200, map[string]any{"id": t.ID, "ok": true})
@@ -1298,6 +1318,7 @@ type createTaskReq struct {
 	TimeoutSeconds       int    `json:"timeout_seconds"`          // task-level timeout (seconds); 0/omitted = unlimited
 	Egress               string `json:"egress"`                   // egress proxy: '' = follow global | 'direct' = direct | 'proxy' = use global proxy
 	PlanHeartbeatSeconds int    `json:"plan_heartbeat_seconds"`   // 0/omitted = heartbeat disabled
+	CoverageRequired     bool   `json:"coverage_required"`        // true = idle rounds dispatch coverage gap intents
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -1331,9 +1352,21 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.CoverageRequired {
+		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+		if err := s.m.pg.SetCoverageRequired(taskID, true); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		t.CoverageRequired = true
+	}
 	log.Printf("[task] new task #%s «%s» goal: %s", t.ID, req.Description, req.Goal)
 	// seed initial asset(s) from goal/description so the event-driven loop has a root.
-	s.seed(t, req.Description+" "+req.Goal)
+	if err := s.seed(t, req.Description+" "+req.Goal); err != nil {
+		s.failSeededTask(t, err)
+		writeErr(w, 500, fmt.Sprintf("task #%s was not started: %v", t.ID, err))
+		return
+	}
 	// Return immediately — goal decomposition is async so the UI isn't blocked.
 	writeJSON(w, 201, t)
 	// Background: emit round-0 marker, decompose goals via LLM, then start engine.
@@ -1423,18 +1456,21 @@ func (s *Server) llmHost() string {
 	return ""
 }
 
-func (s *Server) seed(t *Task, text string) {
+// seed records the target parsed from the task text as its first asset and
+// scope. An error means the target was found but could not be recorded; the
+// task must not run, because its first agent insert would define the scope.
+func (s *Server) seed(t *Task, text string) error {
 	scheme, host, port, ok := parseTarget(text)
 	if !ok {
 		log.Printf("[seed] task %s: could not parse a target host/IP from %q — not creating a site (configure scope manually)", t.ID, text)
 		t.Notify()
-		return
+		return nil
 	}
 	// P0-1 guard: never treat the configured LLM gateway as a target.
 	if gw := s.llmHost(); gw != "" && host == gw {
 		log.Printf("[seed] task %s: target %q is an LLM gateway — refusing it as a pentest target", t.ID, host)
 		t.Notify()
-		return
+		return nil
 	}
 
 	u := scheme + "://" + host
@@ -1443,12 +1479,16 @@ func (s *Server) seed(t *Task, text string) {
 	}
 	var rootID int64
 	if as := s.m.Assets(); as != nil {
+		var err error
 		if net.ParseIP(host) != nil {
-			rootID, _ = as.UpsertIP(db.UpsertIPReq{IP: host})
+			rootID, err = as.UpsertIP(db.UpsertIPReq{IP: host})
 		} else if scheme == "https" || scheme == "http" {
-			rootID, _ = as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: u})
+			rootID, err = as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: u})
 		} else {
-			rootID, _ = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: host})
+			rootID, err = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: host})
+		}
+		if err != nil {
+			return fmt.Errorf("seed target %s: %w", u, err)
 		}
 	}
 	// anchor the seeded assets to this task's begin root as lineage/provenance
@@ -1457,9 +1497,20 @@ func (s *Server) seed(t *Task, text string) {
 		if begin, _ := t.Store.OriginFactID(); begin > 0 {
 			_ = t.Store.Anchor(begin, rootID)
 		}
+		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+			if net.ParseIP(host) != nil {
+				err = s.m.Assets().AddAutoScope(taskID, "ip", "", "", host)
+			} else {
+				err = s.m.Assets().AddAutoScope(taskID, "service", host, u, "")
+			}
+			if err != nil {
+				return fmt.Errorf("record seed target %s in task scope: %w", u, err)
+			}
+		}
 	}
 	log.Printf("[seed] task %s: target site %s", t.ID, u)
 	t.Notify()
+	return nil
 }
 
 func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {

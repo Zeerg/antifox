@@ -311,6 +311,9 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				factFrom[e.To] = e.From
 			}
 		}
+		// Cold members are folded only in this presentation. Canonical list_facts,
+		// node_detail, coverage queries, and prove_goal still use the real nodes.
+		hidden := hiddenMembersFor(t.ts)
 		fr, _ := t.ts.Frontier(100)
 		out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf)
 		all, _ := t.ts.ListAllByKind(db.KindIntent)
@@ -320,7 +323,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			case "running":
 				running = append(running, n)
 			case "done", "blocked", "exhausted":
-				if len(recentDone) < 15 {
+				if !hidden(n.ID) && len(recentDone) < 15 {
 					recentDone = append(recentDone, n)
 				}
 			}
@@ -335,6 +338,14 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		} else {
 			out["frontier_open"] = len(fr)
 		}
+		if t.as != nil && t.taskID > 0 {
+			if coverage, err := t.as.TaskCoverage(t.taskID, t.ts.ID()); err == nil {
+				if classCoverage, classErr := t.as.TaskClassCoverage(t.taskID, t.ts.ID()); classErr == nil {
+					coverage.ClassGaps = classCoverage
+				}
+				out["coverage"] = coverage
+			}
+		}
 		// findings (confirmed vulns) and facts (worker exploration results) are
 		// now distinct node kinds. recent_facts surfaces fact summaries (esp.
 		// negative results) so the planner sees them in one call; full content
@@ -348,6 +359,9 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		for _, n := range factNodes {
 			if len(recentFacts) >= 20 {
 				break
+			}
+			if hidden(n.ID) {
+				continue
 			}
 			m := compactNode(n)
 			if from := factFrom[n.ID]; from > 0 {
@@ -365,6 +379,17 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			recentFacts = append(recentFacts, m)
 		}
 		out["recent_facts"] = recentFacts // recent facts as {id, summary, from_intent, confidence?}; details/evidence via node_detail(id)
+		// Digest bodies replace folded cold members in the bounded default view.
+		// Overflow ids remain reachable through expand_digest.
+		if digests, more, moreTotal := coldDigestsRecent(t.ts, 15); len(digests) > 0 {
+			out["cold_digests"] = digests
+			if len(more) > 0 {
+				out["cold_digests_more"] = more
+			}
+			if moreTotal > len(more) {
+				out["cold_digests_more_count"] = moreTotal
+			}
+		}
 		// the original task (root) so the planner always has it, not just the
 		// decomposed goals.
 		if description, goal, err := t.ts.Root(); err == nil {
@@ -488,6 +513,22 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		priority = 5
 	}
 	anchors := pidList(it.AssetIDs)
+	if len(anchors) > 0 {
+		if t.as == nil {
+			return 0, fmt.Errorf("asset scope gate unavailable: AssetStore is not initialized")
+		}
+		hits, err := t.as.CheckAssetsIntercept(t.taskID, anchors)
+		if err != nil {
+			return 0, fmt.Errorf("asset scope gate failed closed; intent was not created: %w", err)
+		}
+		if len(hits) > 0 {
+			reasons := make([]string, 0, len(hits))
+			for _, hit := range hits {
+				reasons = append(reasons, hit.Describe())
+			}
+			return 0, fmt.Errorf("intent rejected by authorized asset scope: %s", strings.Join(reasons, "; "))
+		}
+	}
 	payload := map[string]any{"summary": it.Summary}
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
@@ -630,7 +671,8 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			"severity":  str("critical|high|medium|low"),
 			"summary":   str("finding summary"),
 			"intent_id": idp("id of the intent that produced this finding (required in task context; optional in session context)"),
-			"asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "affected asset ids (optional, 0/1/many): parameters/endpoints/sites etc. Fill all when one vuln affects several; may be omitted for pure observations."},
+			"asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "affected asset ids (optional, 0/1/many): parameters/endpoints/sites etc. Fill all when one vuln affects several; may be omitted for pure observations. Defaults to the intent's target assets."},
+			"domains":   map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"auth", "authz", "injection", "xss", "ssrf", "file", "logic", "exposure", "service"}}, "description": "problem domains this confirmed finding exercised; use explicit keys so coverage does not depend on prose keywords."},
 			"evidence":  str("evidence/PoC text"),
 			"reproduction": map[string]any{
 				"type":        "object",
@@ -653,11 +695,15 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				VulnClass, Severity, Summary, Evidence string
 				IntentID                               json.RawMessage   `json:"intent_id"`
 				AssetIDs                               []json.RawMessage `json:"asset_ids"`
+				Domains                                []string          `json:"domains"`
 				Reproduction                           json.RawMessage   `json:"reproduction"`
 			}
 			_ = json.Unmarshal(in, &a)
 			payload := map[string]any{"vulnclass": a.VulnClass, "severity": a.Severity, "summary": a.Summary,
 				"evidence": map[string]any{"by": t.worker, "poc": a.Evidence}}
+			if len(a.Domains) > 0 {
+				payload["domains"] = a.Domains
+			}
 			repro := a.Reproduction
 			if len(repro) > 2 { // "{}" is 2 bytes; only carry a real recipe
 				// Resolve steps → real traffic exchange ids at record time (host callback),
@@ -675,6 +721,13 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 					anchors = append(anchors, p)
 				}
 			}
+			intent := pid(a.IntentID)
+			if len(anchors) == 0 {
+				anchors = t.intentAssetIDs(intent)
+			}
+			if err := t.validateWriteScope(intent, anchors); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			var id int64
 			if t.ts != nil {
 				var err error
@@ -682,7 +735,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
-				if intent := pid(a.IntentID); intent > 0 {
+				if intent > 0 {
 					_ = t.ts.Link(intent, db.RelYields, id) // chain: intent -> finding
 				}
 				_, _ = t.ts.AddStandaloneFinding(t.taskID, id, a.VulnClass, a.Severity, a.Summary, a.Evidence, t.worker, anchors)
@@ -714,6 +767,53 @@ type factItem struct {
 	Confidence string            `json:"confidence"` // observed (seen directly) | inferred (deduced from observations)
 	IntentID   json.RawMessage   `json:"intent_id"`
 	AssetIDs   []json.RawMessage `json:"asset_ids"`
+	Domains    []string          `json:"domains"` // explicit problem-domain keys: auth/authz/injection/xss/ssrf/file/logic/exposure/service
+}
+
+// validateWriteScope ensures a fact/finding cannot attach to a foreign intent
+// or to global assets outside the current task's authorized scope.
+func (t *ToolSet) validateWriteScope(intentID int64, assetIDs []int64) error {
+	if t.ts == nil {
+		return fmt.Errorf("exploration store is not initialized")
+	}
+	if intentID > 0 {
+		node, err := t.ts.GetNode(intentID)
+		if err != nil {
+			return fmt.Errorf("load intent %d: %w", intentID, err)
+		}
+		if node == nil || node.Kind != db.KindIntent {
+			return fmt.Errorf("intent_id %d does not belong to this task", intentID)
+		}
+	}
+	if t.taskID > 0 && t.as != nil && len(assetIDs) > 0 {
+		hits, err := t.as.CheckAssetsIntercept(t.taskID, assetIDs)
+		if err != nil {
+			return fmt.Errorf("asset scope check failed: %w", err)
+		}
+		if len(hits) > 0 {
+			return fmt.Errorf("asset scope rejected: %s", hits[0].Describe())
+		}
+	}
+	return nil
+}
+
+// intentAssetIDs returns the intent's structured target assets so facts and
+// findings inherit the same anchor even when the model omits asset_ids.
+func (t *ToolSet) intentAssetIDs(intentID int64) []int64 {
+	if t.ts == nil || intentID <= 0 {
+		return nil
+	}
+	n, err := t.ts.GetNode(intentID)
+	if err != nil || n == nil {
+		return nil
+	}
+	var payload struct {
+		AssetIDs []int64 `json:"asset_ids"`
+	}
+	if json.Unmarshal(n.Payload, &payload) != nil {
+		return nil
+	}
+	return payload.AssetIDs
 }
 
 // recordOneFact writes one fact node and links it to the intent
@@ -733,14 +833,24 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	if c := strings.TrimSpace(it.Confidence); c != "" {
 		payload["confidence"] = c
 	}
-	// a fact is its OWN node kind (distinct from a vuln finding).
-	id, err := t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, pidList(it.AssetIDs))
-	if err != nil {
-		return 0, err
+	if len(it.Domains) > 0 {
+		payload["domains"] = it.Domains
 	}
 	intent := pid(it.IntentID)
 	if intent <= 0 {
 		intent = defaultIntent
+	}
+	anchors := pidList(it.AssetIDs)
+	if len(anchors) == 0 {
+		anchors = t.intentAssetIDs(intent)
+	}
+	if err := t.validateWriteScope(intent, anchors); err != nil {
+		return 0, err
+	}
+	// a fact is its OWN node kind (distinct from a vuln finding).
+	id, err := t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, anchors)
+	if err != nil {
+		return 0, err
 	}
 	if intent > 0 {
 		_ = t.ts.Link(intent, db.RelYields, id) // chain: intent -> fact
@@ -758,13 +868,14 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"  · confidence = observed (seen directly in output) | inferred (deduced from observations).\n"+
 		"  · **Negative conclusions** (not injectable / port closed / no entry found etc.) especially need evidence and an honest confidence — they make the planner abandon the direction and a wrong negative is costly; if you only probed once or evidence is weak, mark inferred — don't treat it as settled.",
 		obj(map[string]any{
-			"facts":      map[string]any{"type": "array", "description": "[use when there are multiple distinct conclusions] fact array; elements have the same fields as the top-level fields below (summary/detail/evidence/confidence/intent_id/asset_ids); omitted intent_id defaults to the top-level intent_id. Returns an ids array equal in length and order.", "items": map[string]any{"type": "object"}},
+			"facts":      map[string]any{"type": "array", "description": "[use when there are multiple distinct conclusions] fact array; elements have the same fields as the top-level fields below (summary/detail/evidence/confidence/intent_id/asset_ids/domains); omitted intent_id defaults to the top-level intent_id. Returns an ids array equal in length and order.", "items": map[string]any{"type": "object"}},
 			"summary":    str("[one summarizing sentence] for this exploration conclusion (a summary of detail)"),
 			"intent_id":  idp("id of the intent that produced this fact (the intent you were handed; used as the per-item default in batch mode)"),
 			"detail":     str("details for this fact: put all of this exploration's observations here"),
 			"evidence":   str("[one line] of key evidence: command + the output line(s) that best prove the conclusion. Keep it concise — don't paste big output (details go in detail)."),
 			"confidence": str("observed (seen directly in output) | inferred (deduced from observations). Negative conclusions must be labeled honestly."),
-			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "related asset ids (optional, 0/1/many): which assets this fact concerns"},
+			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "related asset ids (optional, 0/1/many): which assets this fact concerns. Defaults to the intent's target assets when omitted."},
+			"domains":    map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"auth", "authz", "injection", "xss", "ssrf", "file", "logic", "exposure", "service"}}, "description": "problem domains this conclusion actually exercised. Required for reliable coverage; use explicit keys rather than relying on prose keywords."},
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1154,11 +1265,13 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 // PlannerTools is the read + intent-generation + goal-judgement tool set.
 func (t *ToolSet) PlannerTools() []actool.CoreTool {
 	return []actool.CoreTool{
-		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
+		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(), t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(),
 		// report_finding: if the planner itself has confirmed a vuln during situation review, it can record it directly (same tool as worker).
 		t.addFinding(),
+		// Task scope and coverage tools drive focused gap planning.
+		t.listAssets(), t.addTaskScope(), t.listUntestedAssets(),
 		// list_companies: view company list + scope + asset counts (get company_id / understand ownership scope).
 		t.listCompanies(),
 		// knowledge base: search scoring rules/goals/general methodology while planning to calibrate exploration intents.
