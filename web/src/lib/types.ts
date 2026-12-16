@@ -197,6 +197,9 @@ export interface Finding {
   cvss_score?: number;
   evidence_count?: number;
   traffic_count?: number;
+  evidence_version?: number;
+  report_evidence_version?: number;
+  evidence_report_stale?: boolean;
 }
 
 export type FindingStatus = "open" | "confirmed" | "fixed" | "false_positive" | "ignored";
@@ -255,6 +258,47 @@ export interface FindingEvidence {
 export interface FindingEvidenceItem {
   evidence: FindingEvidence;
   url: string;
+}
+
+export type EvidenceRole = "baseline" | "proof" | "verification" | "supporting";
+export type RetestOutcome = "reproduced" | "fixed" | "inconclusive";
+
+export interface EvidenceSnapshot {
+  id: number;
+  finding_id: number;
+  exchange_id: string;
+  request?: string;
+  response?: string;
+  request_base64?: string;
+  response_base64?: string;
+  request_sha256: string;
+  response_sha256: string;
+  created_at: string;
+  verified: boolean;
+}
+
+export interface EvidenceBinding {
+  finding_id: number;
+  node_id: number;
+  version: number;
+  snapshot_id: number;
+  role: EvidenceRole;
+  notes: string;
+  sort_order: number;
+  created_at: string;
+  outcome?: RetestOutcome;
+  snapshot: EvidenceSnapshot;
+}
+
+export interface FindingRetest {
+  id: number;
+  finding_id: number;
+  node_id: number;
+  binding_version: number;
+  outcome: RetestOutcome;
+  comparable: boolean;
+  auto_triaged: boolean;
+  created_at: string;
 }
 
 // Async "AI analysis" job state (POST enrich / GET enrich/status).

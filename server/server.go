@@ -57,6 +57,10 @@ type Server struct {
 	enrichMu   sync.Mutex
 	enrichJobs map[int64]*enrichJob
 
+	// evidenceExchanges defaults to the manager's traffic store; tests may supply
+	// an isolated capture source without starting a recording proxy.
+	evidenceExchanges exchangeGetter
+
 	// policyChangeMu serializes candidate evaluation with runtime/intercept writes,
 	// so concurrent admin requests cannot gate one policy and save another.
 	policyChangeMu sync.Mutex
@@ -709,6 +713,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/findings/{id}/traffic", s.linkFindingTraffic)
 	mux.HandleFunc("GET /api/findings/{id}/traffic", s.listFindingTraffic)
 	mux.HandleFunc("DELETE /api/findings/{id}/traffic/{eid}", s.unlinkFindingTraffic)
+	// Immutable evidence snapshots, version history, and comparable retests.
+	mux.HandleFunc("POST /api/findings/{id}/snapshots", s.bindFindingEvidenceSnapshot)
+	mux.HandleFunc("GET /api/findings/{id}/snapshots", s.listFindingEvidenceSnapshots)
+	mux.HandleFunc("POST /api/findings/{id}/retest", s.retestFinding)
 	mux.HandleFunc("POST /api/chat", s.chat)
 	mux.HandleFunc("POST /api/tasks/{id}/chat/stop", s.stopChat)
 

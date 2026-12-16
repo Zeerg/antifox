@@ -6,6 +6,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -20,11 +21,12 @@ import (
 )
 
 type reportJob struct {
-	Status    string    `json:"status"` // generating | done | failed
-	Filename  string    `json:"filename,omitempty"`
-	Error     string    `json:"error,omitempty"`
-	StartedAt time.Time `json:"started_at"`
-	path      string    // absolute path (not serialized)
+	Status           string    `json:"status"` // generating | done | failed
+	Filename         string    `json:"filename,omitempty"`
+	Error            string    `json:"error,omitempty"`
+	StartedAt        time.Time `json:"started_at"`
+	path             string    // absolute path (not serialized)
+	evidenceVersions map[int64]int64
 }
 
 // POST /api/report/generate?task=&company=&client=&title= — start async docx build.
@@ -34,6 +36,15 @@ func (s *Server) generateReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "no active task")
 		return
 	}
+	in, err := s.buildReportInputChecked(t, r.URL.Query())
+	if err != nil {
+		status := 500
+		if errors.Is(err, db.ErrStaleEvidenceReport) || errors.Is(err, db.ErrEvidenceTampered) {
+			status = 409
+		}
+		writeErr(w, status, err.Error())
+		return
+	}
 	s.reportMu.Lock()
 	if j := s.reportJobs[t.ID]; j != nil && j.Status == "generating" {
 		snap := *j // copy under lock; the goroutine mutates *j concurrently
@@ -41,12 +52,11 @@ func (s *Server) generateReport(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, snap)
 		return
 	}
-	job := &reportJob{Status: "generating", StartedAt: time.Now()}
+	job := &reportJob{Status: "generating", StartedAt: time.Now(), evidenceVersions: reportEvidenceVersions(in)}
 	s.reportJobs[t.ID] = job
 	snap := *job
 	s.reportMu.Unlock()
 
-	in := s.buildReportInput(t, r.URL.Query())
 	taskID := t.ID
 	taskDesc := t.Description
 	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format"))) // ""/docx | md
@@ -69,6 +79,18 @@ func (s *Server) generateReport(w http.ResponseWriter, r *http.Request) {
 		} else {
 			outPath, err = report.GenerateDocx(reportCtx, s.m.pg, in, filepath.Join(s.dataDir, "reports"), taskID)
 		}
+		if err == nil {
+			versions := make(map[int64]int64)
+			for _, finding := range in.Findings {
+				if finding.EvidenceVersion > 0 {
+					versions[finding.NodeID] = finding.EvidenceVersion
+				}
+			}
+			if stampErr := s.m.pg.MarkFindingReportEvidenceVersions(versions); stampErr != nil {
+				err = stampErr
+				_ = os.Remove(outPath)
+			}
+		}
 		s.reportMu.Lock()
 		if err != nil {
 			job.Status = "failed"
@@ -86,7 +108,7 @@ func (s *Server) generateReport(w http.ResponseWriter, r *http.Request) {
 			size = fi.Size()
 		}
 		tid, _ := strconv.ParseInt(taskID, 10, 64)
-		_, _ = s.m.pg.AddReport(tid, taskDesc, filepath.Base(outPath), outPath, size, in.CompanyName)
+		_, _ = s.m.pg.AddReportWithEvidence(tid, taskDesc, filepath.Base(outPath), outPath, size, in.CompanyName, reportEvidenceVersions(in))
 	}()
 	writeJSON(w, 202, snap)
 }
@@ -128,6 +150,10 @@ func (s *Server) downloadReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "report not generated yet")
 		return
 	}
+	if err := s.validateStoredReportEvidence(job.evidenceVersions); err != nil {
+		writeErr(w, 409, err.Error())
+		return
+	}
 	w.Header().Set("Content-Type", reportContentType(path))
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
 	http.ServeFile(w, r, path)
@@ -145,9 +171,33 @@ func reportContentType(path string) string {
 	}
 }
 
-// buildReportInput flattens the task's confirmed findings + global asset counts
-// into the report input, with optional query overrides for the cover metadata.
-func (s *Server) buildReportInput(t *Task, q map[string][]string) *report.GenInput {
+func (s *Server) validateStoredReportEvidence(versions map[int64]int64) error {
+	for nodeID, consumedVersion := range versions {
+		currentVersion, _, err := s.m.pg.FindingEvidenceVersions(nodeID)
+		if err != nil {
+			return fmt.Errorf("validate report evidence for finding %d: %w", nodeID, err)
+		}
+		if currentVersion != consumedVersion {
+			return fmt.Errorf("%w: report used finding node %d evidence version %d, current version is %d; regenerate the report",
+				db.ErrStaleEvidenceReport, nodeID, consumedVersion, currentVersion)
+		}
+	}
+	return nil
+}
+
+func reportEvidenceVersions(in *report.GenInput) map[int64]int64 {
+	versions := make(map[int64]int64)
+	for _, finding := range in.Findings {
+		// Zero is meaningful: binding the first evidence snapshot later must make
+		// a report generated without evidence stale too.
+		versions[finding.NodeID] = finding.EvidenceVersion
+	}
+	return versions
+}
+
+// buildReportInputChecked flattens confirmed findings and rejects tampered or
+// stale evidence before any AI/DOCX work starts.
+func (s *Server) buildReportInputChecked(t *Task, q map[string][]string) (*report.GenInput, error) {
 	get := func(k string) string {
 		if v := q[k]; len(v) > 0 {
 			return strings.TrimSpace(v[0])
@@ -191,9 +241,22 @@ func (s *Server) buildReportInput(t *Task, q map[string][]string) *report.GenInp
 			PoC: p.Evidence.PoC, CreatedAt: n.CreatedAt,
 			Reproduction: p.Reproduction, // authoritative test_process — rendered verbatim, AI skips rebuild
 		}
-		// Reuse persisted enrichment (from the findings page "AI analysis") so the report
-		// is consistent with what the user reviewed and skips a redundant LLM call.
-		if enr, _ := s.m.pg.GetFindingEnrichment(n.ID); enr != nil {
+		material, evidenceVersion, err := s.m.pg.FindingEvidenceSourceMaterial(n.ID)
+		if err != nil {
+			return nil, fmt.Errorf("load verified evidence for finding %d: %w", n.ID, err)
+		}
+		_, _, enrichmentVersion, err := s.m.pg.FindingEvidenceVersionState(n.ID)
+		if err != nil {
+			return nil, fmt.Errorf("load enrichment evidence version for finding %d: %w", n.ID, err)
+		}
+		fi.EvidenceSourceMaterial = material
+		fi.EvidenceVersion = evidenceVersion
+		// Reuse persisted enrichment only when it consumed the exact evidence
+		// version being rendered. Report generation intentionally remains
+		// possible after new evidence; the old report is stale, not the source
+		// material, and regeneration stamps the new version atomically.
+		enrichmentFresh := enrichmentVersion == evidenceVersion
+		if enr, _ := s.m.pg.GetFindingEnrichment(n.ID); enr != nil && enrichmentFresh {
 			if reuseEnrichment {
 				fi.Enrichment = reportEnrichmentFromDB(enr)
 			}
@@ -255,7 +318,7 @@ func (s *Server) buildReportInput(t *Task, q map[string][]string) *report.GenInp
 	if strings.TrimSpace(logoRel) != "" {
 		logoPath = filepath.Join(s.dataDir, logoRel) // stored relative → absolute for python
 	}
-	return &report.GenInput{
+	in := &report.GenInput{
 		CompanyName:   defaultStrSrv(get("company"), companyName),
 		CompanyNameEn: companyEn,
 		ClientName:    get("client"),
@@ -273,6 +336,7 @@ func (s *Server) buildReportInput(t *Task, q map[string][]string) *report.GenInp
 		SkillDir:    s.skillDir,
 		DataDir:     s.dataDir, // used to scrub internal scratch paths from customer reports
 	}
+	return in, nil
 }
 
 func defaultStrSrv(v, d string) string {

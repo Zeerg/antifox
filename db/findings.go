@@ -8,18 +8,20 @@ import (
 
 // DBFinding is a row in the standalone findings table (persists across task deletion).
 type DBFinding struct {
-	ID              int64
-	TaskID          *int64
-	NodeID          *int64
-	VulnClass       string
-	Severity        string
-	Summary         string
-	Evidence        string
-	Worker          string
-	AssetIDs        []int64
-	CreatedAt       time.Time
-	TaskDescription string          // populated via LEFT JOIN on tasks
-	Reproduction    json.RawMessage // structured reproduction recorded inline by the agent (nullable); null = none (post-hoc enrichment fallback)
+	ID                    int64
+	TaskID                *int64
+	NodeID                *int64
+	VulnClass             string
+	Severity              string
+	Summary               string
+	Evidence              string
+	Worker                string
+	AssetIDs              []int64
+	CreatedAt             time.Time
+	TaskDescription       string          // populated via LEFT JOIN on tasks
+	Reproduction          json.RawMessage // structured reproduction recorded inline by the agent (nullable); null = none (post-hoc enrichment fallback)
+	EvidenceVersion       int64
+	ReportEvidenceVersion int64
 }
 
 // AddFinding inserts a finding into the standalone findings table. taskID and
@@ -63,12 +65,14 @@ func (d *DB) GetFindingByNodeID(nodeID int64) (*DBFinding, error) {
 	err := d.QueryRow(`
 		SELECT f.id, f.task_id, f.node_id, f.vulnclass, f.severity, f.summary,
 		       f.evidence, f.worker, f.asset_ids, f.created_at,
-		       COALESCE(t.description, '') AS task_description, COALESCE(f.reproduction::text, '')
+		       COALESCE(t.description, '') AS task_description, COALESCE(f.reproduction::text, ''),
+		       f.evidence_version, f.report_evidence_version
 		FROM findings f LEFT JOIN tasks t ON f.task_id = t.id
 		WHERE f.node_id = $1
 		ORDER BY f.id DESC LIMIT 1`, nodeID).
 		Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Severity, &f.Summary,
-			&f.Evidence, &f.Worker, &aidsJSON, &f.CreatedAt, &f.TaskDescription, &repro)
+			&f.Evidence, &f.Worker, &aidsJSON, &f.CreatedAt, &f.TaskDescription, &repro,
+			&f.EvidenceVersion, &f.ReportEvidenceVersion)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -90,7 +94,8 @@ func (d *DB) ListFindings(limit int) ([]*DBFinding, error) {
 	rows, err := d.Query(`
 		SELECT f.id, f.task_id, f.node_id, f.vulnclass, f.severity, f.summary,
 		       f.evidence, f.worker, f.asset_ids, f.created_at,
-		       COALESCE(t.description, '') AS task_description
+		       COALESCE(t.description, '') AS task_description,
+		       f.evidence_version, f.report_evidence_version
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
 		ORDER BY f.created_at DESC
@@ -104,7 +109,8 @@ func (d *DB) ListFindings(limit int) ([]*DBFinding, error) {
 		f := &DBFinding{}
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.CreatedAt, &f.TaskDescription); err != nil {
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.CreatedAt, &f.TaskDescription,
+			&f.EvidenceVersion, &f.ReportEvidenceVersion); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)

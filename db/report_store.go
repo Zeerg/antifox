@@ -7,6 +7,7 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -62,25 +63,39 @@ func (d *DB) SetReportLogo(path string) error {
 }
 
 type Report struct {
-	ID        int64     `json:"id"`
-	TaskID    *int64    `json:"task_id,omitempty"`
-	TaskDesc  string    `json:"task_desc"`
-	Filename  string    `json:"filename"`
-	Path      string    `json:"-"`
-	Size      int64     `json:"size"`
-	Company   string    `json:"company"`
-	CreatedAt time.Time `json:"created_at"`
+	ID               int64           `json:"id"`
+	TaskID           *int64          `json:"task_id,omitempty"`
+	TaskDesc         string          `json:"task_desc"`
+	Filename         string          `json:"filename"`
+	Path             string          `json:"-"`
+	Size             int64           `json:"size"`
+	Company          string          `json:"company"`
+	CreatedAt        time.Time       `json:"created_at"`
+	EvidenceVersions map[int64]int64 `json:"evidence_versions,omitempty"`
 }
 
 // AddReport records a generated report. taskID 0 → NULL.
 func (d *DB) AddReport(taskID int64, taskDesc, filename, path string, size int64, company string) (int64, error) {
+	return d.AddReportWithEvidence(taskID, taskDesc, filename, path, size, company, nil)
+}
+
+// AddReportWithEvidence records the exact finding evidence versions consumed by
+// the artifact so downloads can reject a report made stale by later bindings.
+func (d *DB) AddReportWithEvidence(taskID int64, taskDesc, filename, path string, size int64, company string, versions map[int64]int64) (int64, error) {
 	var tid *int64
 	if taskID > 0 {
 		tid = &taskID
 	}
+	versionsJSON, err := json.Marshal(versions)
+	if err != nil {
+		return 0, fmt.Errorf("encode report evidence versions: %w", err)
+	}
+	if versions == nil {
+		versionsJSON = []byte("{}")
+	}
 	var id int64
-	err := d.QueryRow(`INSERT INTO reports (task_id, task_desc, filename, path, size, company)
-		VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`, tid, taskDesc, filename, path, size, company).Scan(&id)
+	err = d.QueryRow(`INSERT INTO reports (task_id, task_desc, filename, path, size, company, evidence_versions)
+		VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb) RETURNING id`, tid, taskDesc, filename, path, size, company, string(versionsJSON)).Scan(&id)
 	return id, err
 }
 
@@ -89,7 +104,7 @@ func (d *DB) ListReports(limit int) ([]*Report, error) {
 	if limit <= 0 {
 		limit = 200
 	}
-	rows, err := d.Query(`SELECT id, task_id, task_desc, filename, path, size, company, created_at
+	rows, err := d.Query(`SELECT id, task_id, task_desc, filename, path, size, company, created_at, evidence_versions::text
 		FROM reports ORDER BY created_at DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
@@ -98,8 +113,12 @@ func (d *DB) ListReports(limit int) ([]*Report, error) {
 	out := []*Report{}
 	for rows.Next() {
 		r := &Report{}
-		if err := rows.Scan(&r.ID, &r.TaskID, &r.TaskDesc, &r.Filename, &r.Path, &r.Size, &r.Company, &r.CreatedAt); err != nil {
+		var versions string
+		if err := rows.Scan(&r.ID, &r.TaskID, &r.TaskDesc, &r.Filename, &r.Path, &r.Size, &r.Company, &r.CreatedAt, &versions); err != nil {
 			return out, err
+		}
+		if err := json.Unmarshal([]byte(versions), &r.EvidenceVersions); err != nil {
+			return out, fmt.Errorf("decode report %d evidence versions: %w", r.ID, err)
 		}
 		out = append(out, r)
 	}
@@ -109,10 +128,14 @@ func (d *DB) ListReports(limit int) ([]*Report, error) {
 // GetReport returns one report record by id (for download).
 func (d *DB) GetReport(id int64) (*Report, error) {
 	r := &Report{}
-	err := d.QueryRow(`SELECT id, task_id, task_desc, filename, path, size, company, created_at FROM reports WHERE id=$1`, id).
-		Scan(&r.ID, &r.TaskID, &r.TaskDesc, &r.Filename, &r.Path, &r.Size, &r.Company, &r.CreatedAt)
+	var versions string
+	err := d.QueryRow(`SELECT id, task_id, task_desc, filename, path, size, company, created_at, evidence_versions::text FROM reports WHERE id=$1`, id).
+		Scan(&r.ID, &r.TaskID, &r.TaskDesc, &r.Filename, &r.Path, &r.Size, &r.Company, &r.CreatedAt, &versions)
 	if err == sql.ErrNoRows {
 		return nil, nil
+	}
+	if err := json.Unmarshal([]byte(versions), &r.EvidenceVersions); err != nil {
+		return nil, fmt.Errorf("decode report %d evidence versions: %w", r.ID, err)
 	}
 	return r, err
 }

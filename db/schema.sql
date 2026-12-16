@@ -628,6 +628,73 @@ CREATE INDEX IF NOT EXISTS idx_findings_time ON findings(created_at DESC);
 -- inline-recorded structured reproduction (entry_point/prerequisites/steps[{request,expected,proves}]/provenance):
 -- filled in report_finding when the agent confirms a vuln; requests are verbatim from real execution → post-hoc enrichment only writes prose, no big regeneration.
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS reproduction JSONB;
+-- Evidence versions are independent of AI enrichment and task lifetime.
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS evidence_version BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_evidence_version BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS enrichment_evidence_version BIGINT NOT NULL DEFAULT 0;
+
+-- Immutable request/response copies made when traffic is bound to a finding.
+-- BYTEA preserves the captured bytes; no traffic-store foreign key is intentional.
+CREATE TABLE IF NOT EXISTS evidence_snapshots (
+    id              BIGSERIAL PRIMARY KEY,
+    finding_id      BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    exchange_id     TEXT NOT NULL,
+    request         BYTEA NOT NULL,
+    response        BYTEA NOT NULL,
+    request_sha256  TEXT NOT NULL CHECK (request_sha256 ~ '^[0-9a-f]{64}$'),
+    response_sha256 TEXT NOT NULL CHECK (response_sha256 ~ '^[0-9a-f]{64}$'),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    captured_at     TIMESTAMPTZ
+);
+ALTER TABLE evidence_snapshots ADD COLUMN IF NOT EXISTS captured_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_evidence_snapshots_finding ON evidence_snapshots(finding_id, id);
+
+-- Each insert is a new binding version. Notes and ordering are versioned with the
+-- binding instead of mutating the snapshot or an earlier report's source material.
+CREATE TABLE IF NOT EXISTS finding_evidence_bindings (
+    finding_id  BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    node_id     BIGINT NOT NULL,
+    version     BIGINT NOT NULL CHECK (version > 0),
+    snapshot_id BIGINT NOT NULL REFERENCES evidence_snapshots(id) ON DELETE CASCADE,
+    role        TEXT NOT NULL CHECK (role IN ('baseline','proof','verification','supporting')),
+    notes       TEXT NOT NULL DEFAULT '',
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (finding_id, version),
+    UNIQUE (snapshot_id)
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_bindings_node ON finding_evidence_bindings(node_id, sort_order, version);
+
+CREATE TABLE IF NOT EXISTS finding_retests (
+    id              BIGSERIAL PRIMARY KEY,
+    finding_id      BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    node_id         BIGINT NOT NULL,
+    binding_version BIGINT NOT NULL,
+    outcome         TEXT NOT NULL CHECK (outcome IN ('reproduced','fixed','inconclusive')),
+    comparable      BOOLEAN NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (finding_id, binding_version),
+    FOREIGN KEY (finding_id, binding_version)
+        REFERENCES finding_evidence_bindings(finding_id, version) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_finding_retests_node ON finding_retests(node_id, created_at DESC);
+
+-- Immutability is enforced below the API as well. Engagement resets use TRUNCATE,
+-- which intentionally does not fire these row triggers.
+CREATE OR REPLACE FUNCTION reject_evidence_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'immutable evidence % cannot be %', TG_TABLE_NAME, TG_OP;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_evidence_snapshots_immutable ON evidence_snapshots;
+CREATE TRIGGER trg_evidence_snapshots_immutable BEFORE UPDATE OR DELETE ON evidence_snapshots
+    FOR EACH ROW EXECUTE FUNCTION reject_evidence_mutation();
+DROP TRIGGER IF EXISTS trg_evidence_bindings_immutable ON finding_evidence_bindings;
+CREATE TRIGGER trg_evidence_bindings_immutable BEFORE UPDATE OR DELETE ON finding_evidence_bindings
+    FOR EACH ROW EXECUTE FUNCTION reject_evidence_mutation();
+DROP TRIGGER IF EXISTS trg_finding_retests_immutable ON finding_retests;
+CREATE TRIGGER trg_finding_retests_immutable BEFORE UPDATE OR DELETE ON finding_retests
+    FOR EACH ROW EXECUTE FUNCTION reject_evidence_mutation();
 
 -- =====================================================================
 -- M. backend log persistence
@@ -774,6 +841,7 @@ CREATE TABLE IF NOT EXISTS reports (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_reports_created ON reports(created_at DESC);
+ALTER TABLE reports ADD COLUMN IF NOT EXISTS evidence_versions JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 -- named report templates: save multiple presets of "issuing org / logo / testers / CVSS / default language", picked when creating a report.
 -- the skeleton (methodology/checklists/tools/spec) comes from editable skills per language — templates don't duplicate it.

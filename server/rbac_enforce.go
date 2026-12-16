@@ -70,7 +70,50 @@ func crudPerm(method, module string) string {
 	}
 }
 
-// permissionForRequest returns the permission a request needs; "" means unmapped (allowed through).
+// permissionsForRequest returns every permission a request needs; nil means unmapped (allowed through).
+func permissionsForRequest(method, fullPath string) []string {
+	perm := permissionForRequest(method, fullPath)
+	if perm == "" {
+		return nil
+	}
+	perms := []string{perm}
+	if returnsCapturedTraffic(fullPath) {
+		// Evidence snapshots are copies of recorded exchanges: reading them through a
+		// finding must not bypass the traffic:read gate on the same bytes.
+		if perm != "finding:read" {
+			perms = append(perms, "finding:read")
+		}
+		perms = append(perms, "traffic:read")
+	} else if copiesCapturedTraffic(method, fullPath) {
+		// Linking copies the exchange into immutable evidence that reports render
+		// verbatim, so it is a read of the exchange even though it returns none of it.
+		perms = append(perms, "traffic:read")
+	}
+	return perms
+}
+
+// returnsCapturedTraffic reports whether a finding route responds with evidence
+// snapshot request/response content. Matching any method fails closed for HEAD and
+// for methods the mux does not route.
+func returnsCapturedTraffic(fullPath string) bool {
+	p := strings.TrimPrefix(fullPath, "/api")
+	if !strings.HasPrefix(p, "/findings/") {
+		return false
+	}
+	return strings.HasSuffix(p, "/snapshots") || strings.HasSuffix(p, "/retest")
+}
+
+// copiesCapturedTraffic reports whether a request links traffic to a finding.
+// Listing the linked exchange metadata (GET) is not a copy.
+func copiesCapturedTraffic(method, fullPath string) bool {
+	if method == http.MethodGet || method == http.MethodHead {
+		return false
+	}
+	p := strings.TrimPrefix(fullPath, "/api")
+	return strings.HasPrefix(p, "/findings/") && strings.HasSuffix(p, "/traffic")
+}
+
+// permissionForRequest returns the module permission a request needs; "" means unmapped (allowed through).
 func permissionForRequest(method, fullPath string) string {
 	p := strings.TrimPrefix(fullPath, "/api")
 	switch {

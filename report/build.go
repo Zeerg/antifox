@@ -66,9 +66,11 @@ type FindingInput struct {
 	// is the authoritative, real reproduction — rendered directly into test_process and
 	// the AI is told to skip reconstructing it (saves tokens + can't fabricate). Empty =
 	// fall back to AI-reconstructed test_process / PoC.
-	Reproduction json.RawMessage
-	CreatedAt    time.Time
-	Enrichment   *Enrichment // pre-loaded persisted enrichment; when set the AI call is skipped
+	Reproduction           json.RawMessage
+	EvidenceSourceMaterial string // verified immutable snapshots; additive to reproduction and PoC
+	EvidenceVersion        int64
+	CreatedAt              time.Time
+	Enrichment             *Enrichment // pre-loaded persisted enrichment; when set the AI call is skipped
 }
 
 // Reproduction is the structured reproduction captured in-situ by the agent (mirrors the
@@ -260,6 +262,11 @@ func assembleVuln(loc string, f FindingInput, enr Enrichment, secNo, dataDir str
 		for _, k := range sortedIntKeys(evByStep) { // unstructured reproduction: evidence appended at the end
 			d.TestProcess = append(d.TestProcess, evByStep[k]...)
 		}
+	}
+	// Verified snapshots augment, never replace, the existing reproduction, AI
+	// enrichment, PoC, and screenshot flow.
+	if strings.TrimSpace(f.EvidenceSourceMaterial) != "" {
+		d.TestProcess = append(d.TestProcess, proofToBlocks(f.EvidenceSourceMaterial)...)
 	}
 	d.RiskAnalysis = enr.RiskAnalysis
 	d.Remediation = enr.Remediation

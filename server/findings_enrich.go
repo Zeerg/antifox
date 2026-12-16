@@ -343,7 +343,14 @@ func (s *Server) runEnrich(id int64, f *db.DBFinding, locale, company string) {
 			fail(fmt.Sprintf("AI analysis panicked: %v", rec))
 		}
 	}()
-	in := report.FindingInput{VulnClass: f.VulnClass, Severity: f.Severity, Summary: f.Summary, PoC: f.Evidence, CreatedAt: f.CreatedAt, Reproduction: f.Reproduction}
+	in := report.FindingInput{NodeID: id, VulnClass: f.VulnClass, Severity: f.Severity, Summary: f.Summary, PoC: f.Evidence, CreatedAt: f.CreatedAt, Reproduction: f.Reproduction}
+	material, evidenceVersion, err := s.m.pg.FindingEvidenceSourceMaterial(id)
+	if err != nil {
+		fail("verified evidence load failed: " + err.Error())
+		return
+	}
+	in.EvidenceSourceMaterial = material
+	in.EvidenceVersion = evidenceVersion
 	// Ground the AI PROSE (description/risk/remediation) in the finding's real work
 	// transcript (the intent that yielded it), so enrichment reflects what actually
 	// happened instead of expanding the one-line summary. Enrichment is prose-only
@@ -363,7 +370,7 @@ func (s *Server) runEnrich(id int64, f *db.DBFinding, locale, company string) {
 	if prev, _ := s.m.pg.GetFindingEnrichment(id); prev != nil && prev.Status != "" {
 		row.Status = prev.Status
 	}
-	if err := s.m.pg.UpsertFindingEnrichment(row); err != nil {
+	if err := s.m.pg.UpsertFindingEnrichmentAtEvidenceVersion(row, evidenceVersion); err != nil {
 		fail("save failed: " + err.Error())
 		return
 	}

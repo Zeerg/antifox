@@ -161,7 +161,7 @@ func workerTrafficBlock(proxyAddr string) string {
 	if proxyAddr == "" {
 		return ""
 	}
-	return "\n\n**Traffic tools**:\n- traffic_search / traffic_get: target traffic is fully stored by the recording proxy (local file tree data/traffic/<host>/<request path>/). To review responses or find already-visited resources, **search traffic first — don't re-curl the same URL**. traffic_search **requires a host** and returns only 3 ultra-light index entries by default (id/method/url/status/resp_len, no response content) — raise limit explicitly for more; to read a record's full text use traffic_get(id)."
+	return "\n\n**Traffic tools**:\n- traffic_search / traffic_get / traffic_blob: target traffic is fully stored by the recording proxy (local file tree data/traffic/<host>/<request path>/). To review responses or find already-visited resources, **search traffic first — don't re-curl the same URL**. traffic_search **requires a host** and returns only 3 ultra-light index entries by default (id/method/url/status/resp_len, no response content) — raise limit explicitly for more; body_contains searches decoded request/response bodies (at least 3 characters). Use traffic_get(id) for the decoded exchange view; when an oversized body shows @blob sha256:<hash>, page through it with traffic_blob(hash), following next_offset until has_more is false."
 }
 
 // artifactSpec is section [C]: the code-owned, non-editable tail appended to every

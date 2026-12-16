@@ -51,8 +51,10 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 	if !strings.HasPrefix(withProxy, "via proxy 127.0.0.1:8080") {
 		t.Fatalf("worker proxy branch body: %q", withProxy)
 	}
-	if !strings.Contains(withProxy, "traffic_search") {
-		t.Fatalf("worker with proxy should inject trafficTool: %q", withProxy)
+	for _, want := range []string{"traffic_search", "traffic_blob", "body_contains", "next_offset"} {
+		if !strings.Contains(withProxy, want) {
+			t.Fatalf("worker with proxy traffic tools missing %q: %q", want, withProxy)
+		}
 	}
 	if !strings.Contains(withProxy, "Artifact output spec") {
 		t.Fatalf("worker missing artifact tail: %q", withProxy)

@@ -36,6 +36,7 @@ type ResetResult struct {
 // statement, so every table here is referenced only from tables also listed here.
 var engagementTruncate = []string{
 	"activity", "exploration_edges", "exploration_anchors", "exploration_nodes",
+	"finding_retests", "finding_evidence_bindings", "evidence_snapshots",
 	"findings", "finding_enrichment", "finding_evidence", "finding_traffic",
 	"conversation_activities", "intercept_pending", "conversations",
 	"reports", "knowledge_retrieval_logs", "scheduler_state",

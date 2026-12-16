@@ -192,13 +192,16 @@ type FindingDTO struct {
 	TaskDescription string `json:"task_description,omitempty"`
 	TS              string `json:"ts"`
 	// enrichment summary (merged from finding_enrichment for list display)
-	EnrName       string  `json:"enr_name,omitempty"`
-	EnrTarget     string  `json:"enr_target,omitempty"`
-	Status        string  `json:"status,omitempty"` // open|confirmed|fixed|false_positive|ignored
-	Enriched      bool    `json:"enriched,omitempty"`
-	CVSSScore     float64 `json:"cvss_score,omitempty"`     // enriched CVSS score (shown directly in the list)
-	EvidenceCount int     `json:"evidence_count,omitempty"` // evidence screenshot count (list shows "N evidence")
-	TrafficCount  int     `json:"traffic_count,omitempty"`  // linked traffic count (list shows "N linked traffic")
+	EnrName               string  `json:"enr_name,omitempty"`
+	EnrTarget             string  `json:"enr_target,omitempty"`
+	Status                string  `json:"status,omitempty"` // open|confirmed|fixed|false_positive|ignored
+	Enriched              bool    `json:"enriched,omitempty"`
+	CVSSScore             float64 `json:"cvss_score,omitempty"`     // enriched CVSS score (shown directly in the list)
+	EvidenceCount         int     `json:"evidence_count,omitempty"` // evidence screenshot count (list shows "N evidence")
+	TrafficCount          int     `json:"traffic_count,omitempty"`  // linked traffic count (list shows "N linked traffic")
+	EvidenceVersion       int64   `json:"evidence_version"`
+	ReportEvidenceVersion int64   `json:"report_evidence_version"`
+	EvidenceReportStale   bool    `json:"evidence_report_stale"`
 }
 
 // findingPayload mirrors the JSON written by the worker's report_finding tool
@@ -241,12 +244,15 @@ func findingDTOsForTask(t *Task, in []*db.Node) []FindingDTO {
 // task_description are empty when the originating task has been deleted (NULL).
 func findingFromDB(f *db.DBFinding) FindingDTO {
 	d := FindingDTO{
-		ID:        i64s(f.ID),
-		VulnClass: f.VulnClass,
-		Severity:  f.Severity,
-		Summary:   f.Summary,
-		Evidence:  f.Evidence,
-		TS:        rfc3339(f.CreatedAt),
+		ID:                    i64s(f.ID),
+		VulnClass:             f.VulnClass,
+		Severity:              f.Severity,
+		Summary:               f.Summary,
+		Evidence:              f.Evidence,
+		EvidenceVersion:       f.EvidenceVersion,
+		ReportEvidenceVersion: f.ReportEvidenceVersion,
+		EvidenceReportStale:   f.ReportEvidenceVersion > 0 && f.ReportEvidenceVersion != f.EvidenceVersion,
+		TS:                    rfc3339(f.CreatedAt),
 	}
 	if f.TaskID != nil {
 		d.TaskID = i64s(*f.TaskID)

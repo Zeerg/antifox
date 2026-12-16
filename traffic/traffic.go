@@ -5,12 +5,15 @@
 package traffic
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -23,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"antifox/db"
 	"antifox/engine/permission"
@@ -50,12 +54,19 @@ CREATE INDEX IF NOT EXISTS idx_ex_tmpl ON exchanges(host, url_template);
 CREATE INDEX IF NOT EXISTS idx_ex_ts   ON exchanges(ts);
 `
 
-const maxInlineBody = 256 * 1024
+const (
+	maxInlineBody = 256 * 1024
 
-// maxIndexBody caps how much of each decoded req/resp body goes into the full-text
-// body index — enough for keyword search + snippets while bounding index growth on
-// large HTML/asset responses.
-const maxIndexBody = 64 * 1024
+	// maxIndexBody caps how much of each decoded req/resp body goes into the
+	// full-text index. It is independent of blob spilling: a spilled body is
+	// indexed from memory before capture completes, so content past the inline
+	// threshold remains searchable. The cap bounds index growth on huge assets.
+	maxIndexBody = 4 * 1024 * 1024
+
+	// maxBlobRead bounds one agent-facing blob page. BlobRange enforces the same
+	// limit so direct callers cannot accidentally allocate an unbounded buffer.
+	maxBlobRead = 8 * 1024
+)
 
 // bodyFTSSchema is the trigram FTS5 index over DECODED request/response bodies,
 // powering "body search" (human keyword search) AND step↔exchange correlation. It is a
@@ -401,6 +412,75 @@ func (t *Traffic) bodyOrBlob(body []byte) string {
 		_ = os.WriteFile(blobPath, body, 0o644)
 	}
 	return fmt.Sprintf("@blob sha256:%s (len=%d)", h, len(body))
+}
+
+var blobHashRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// blobPath locates a content-addressed body after validating the hash as pure
+// hex. Current captures use two bucket levels; the one-level layout is accepted
+// for compatibility with other ARTEX-family stores.
+func (t *Traffic) blobPath(hash string) (string, error) {
+	hash = strings.ToLower(strings.TrimSpace(hash))
+	if !blobHashRE.MatchString(hash) {
+		return "", errors.New("invalid blob hash: expected 64 hexadecimal characters")
+	}
+	for _, path := range []string{
+		filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash[2:4], hash+".bin"),
+		filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin"),
+	} {
+		if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("blob %s not found", hash)
+}
+
+// BlobRange reads at most maxBlobRead bytes from a stored body and reports its
+// total size. Offsets are byte-based, matching the content hash and the cursors
+// returned by traffic_blob. An offset at or past EOF returns an empty page.
+func (t *Traffic) BlobRange(hash string, offset, length int64) (data []byte, total int64, err error) {
+	if offset < 0 {
+		return nil, 0, errors.New("blob offset must be non-negative")
+	}
+	if length < 0 {
+		return nil, 0, errors.New("blob length must be non-negative")
+	}
+	if length == 0 || length > maxBlobRead {
+		length = maxBlobRead
+	}
+	path, err := t.blobPath(hash)
+	if err != nil {
+		return nil, 0, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, fmt.Errorf("open blob: %w", err)
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, 0, fmt.Errorf("stat blob: %w", err)
+	}
+	total = st.Size()
+	if offset >= total {
+		return nil, total, nil
+	}
+	// Subtract instead of adding offset+length so a huge offset cannot overflow.
+	if length > total-offset {
+		length = total - offset
+	}
+	buf := make([]byte, length)
+	n, err := f.ReadAt(buf, offset)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, total, fmt.Errorf("read blob at offset %d: %w", offset, err)
+	}
+	if n != len(buf) {
+		// Content-addressed blobs are immutable. A short read after a successful
+		// stat means the file changed underneath us; fail rather than returning a
+		// non-advancing cursor or silently truncating evidence.
+		return nil, total, fmt.Errorf("read blob at offset %d: got %d of %d bytes", offset, n, len(buf))
+	}
+	return buf[:n], total, nil
 }
 
 func headerLines(h map[string][]string) string {
@@ -1254,10 +1334,10 @@ func (t *Traffic) Count() (int, error) {
 	return n, err
 }
 
-// query returns one page of exchange metadata filtered by host and/or a url
-// substring. Default page size is intentionally small (3) to keep tool results
-// lightweight and capped at 10; page is 0-based (page*limit offset).
-func (t *Traffic) query(host, contains string, page, limit int) ([]ExchangeMeta, error) {
+// query returns one page of exchange metadata filtered by host, URL substring,
+// and/or decoded body text. Default page size is intentionally small (3) to keep
+// tool results lightweight and capped at 10; page is 0-based (page*limit offset).
+func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
 	if limit <= 0 {
 		limit = 3
 	}
@@ -1276,6 +1356,17 @@ func (t *Traffic) query(host, contains string, page, limit int) ([]ExchangeMeta,
 	if contains != "" {
 		q += ` AND (url LIKE ? OR url_template LIKE ?)`
 		args = append(args, "%"+contains+"%", "%"+contains+"%")
+	}
+	if keyword := strings.TrimSpace(bodyContains); keyword != "" {
+		if !t.ftsOK {
+			return nil, errors.New("body_contains is unavailable because the decoded-body full-text index is disabled")
+		}
+		if utf8.RuneCountInString(keyword) < 3 {
+			return nil, errors.New("body_contains must contain at least 3 characters")
+		}
+		cond, arg, _ := t.bodyCond(keyword)
+		q += ` AND ` + cond
+		args = append(args, arg)
 	}
 	q += ` ORDER BY ts DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, page*limit)
@@ -1305,14 +1396,15 @@ func (t *Traffic) Tools() []actool.CoreTool {
 
 	search := actool.Build(actool.Spec{
 		Name:        "traffic_search",
-		Description: "Query target traffic captured by the recording proxy (host is required; optional URL substring filter). Returns only an ultra-light index (id/method/url/status/resp_len) — no response content. Default 3 results, max 10 per page; use page to paginate (page=0 first); use traffic_get(id) for an entry's request/response verbatim. Reach for this first when revisiting accessed resources or hunting endpoints — avoids re-curling the same URL.",
+		Description: "Query target traffic captured by the recording proxy (host is required; optional URL substring and decoded-body filters). body_contains searches request/response bodies with substring full-text matching and requires at least 3 characters. Returns only an ultra-light index (id/method/url/status/resp_len) — no response content. Default 3 results, max 10 per page; use page to paginate (page=0 first); use traffic_get(id) for an entry's request/response and traffic_blob(hash) for spilled bodies. Reach for this first when revisiting accessed resources or hunting endpoints — avoids re-curling the same URL.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"host":     map[string]any{"type": "string", "description": "filter by host (required, e.g. '192.168.1.100:8082')"},
-				"contains": map[string]any{"type": "string", "description": "URL substring filter (optional, e.g. 'api' / 'login')"},
-				"limit":    map[string]any{"type": "integer", "description": "results per page, default 3, max 10"},
-				"page":     map[string]any{"type": "integer", "description": "page number starting at 0, default 0 (ts-descending pagination)"},
+				"host":          map[string]any{"type": "string", "description": "filter by host (required, e.g. '192.168.1.100:8082')"},
+				"contains":      map[string]any{"type": "string", "description": "URL substring filter (optional, e.g. 'api' / 'login')"},
+				"body_contains": map[string]any{"type": "string", "description": "decoded request/response body substring (optional, at least 3 characters)"},
+				"limit":         map[string]any{"type": "integer", "description": "results per page, default 3, max 10"},
+				"page":          map[string]any{"type": "integer", "description": "page number starting at 0, default 0 (ts-descending pagination)"},
 			},
 			"required": []any{"host"},
 		},
@@ -1321,6 +1413,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			var a struct {
 				Host, Contains string
+				BodyContains   string `json:"body_contains"`
 				Limit          int
 				Page           int
 			}
@@ -1328,7 +1421,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			if strings.TrimSpace(a.Host) == "" {
 				return actool.Errorf("host is required: specify the host to query (e.g. '192.168.1.100:8082') to avoid a full-table scan."), nil
 			}
-			rows, err := t.query(a.Host, a.Contains, a.Page, a.Limit)
+			rows, err := t.query(a.Host, a.Contains, a.BodyContains, a.Page, a.Limit)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -1354,7 +1447,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 
 	get := actool.Build(actool.Spec{
 		Name:        "traffic_get",
-		Description: "Fetch one captured exchange's request/response verbatim by id (truncated when too large). Pair with traffic_search to avoid repeated curls.",
+		Description: "Fetch one captured exchange's request/response verbatim by id (truncated when too large). Pair with traffic_search to avoid repeated curls. Large bodies include an @blob sha256 reference for traffic_blob.",
 		Schema: map[string]any{
 			"type":       "object",
 			"properties": map[string]any{"id": map[string]any{"type": "string", "description": "id returned by traffic_search"}},
@@ -1372,7 +1465,67 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			return actool.Text("=== REQUEST ===\n" + clip(req, 2500) + "\n\n=== RESPONSE ===\n" + clip(resp, 4000)), nil
 		},
 	})
-	return []actool.CoreTool{search, get}
+
+	blob := actool.Build(actool.Spec{
+		Name:        "traffic_blob",
+		Description: "Read a spilled request/response body in bounded byte pages. Pass the 64-character hash from an @blob sha256 reference in traffic_get. Each call returns at most 8192 bytes plus total size, next_offset and has_more cursors; continue at next_offset until has_more is false. UTF-8 text is returned directly; binary or invalid UTF-8 pages are hex-encoded.",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"hash":   map[string]any{"type": "string", "description": "64-character SHA-256 from the @blob reference"},
+				"offset": map[string]any{"type": "integer", "description": "zero-based byte offset, default 0; must be non-negative"},
+				"length": map[string]any{"type": "integer", "description": "bytes to read, default and maximum 8192"},
+			},
+			"required": []any{"hash"},
+		},
+		ReadOnly:    ro,
+		Permissions: allow,
+		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var a struct {
+				Hash   string `json:"hash"`
+				Offset int64  `json:"offset"`
+				Length int64  `json:"length"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf(fmt.Sprintf("invalid traffic_blob input: %v", err)), nil
+			}
+			data, total, err := t.BlobRange(a.Hash, a.Offset, a.Length)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			nextOffset := a.Offset + int64(len(data))
+			page := struct {
+				Hash       string `json:"hash"`
+				Offset     int64  `json:"offset"`
+				Length     int    `json:"length"`
+				Total      int64  `json:"total"`
+				NextOffset int64  `json:"next_offset"`
+				HasMore    bool   `json:"has_more"`
+				Encoding   string `json:"encoding"`
+				Data       string `json:"data"`
+			}{
+				Hash:       strings.ToLower(strings.TrimSpace(a.Hash)),
+				Offset:     a.Offset,
+				Length:     len(data),
+				Total:      total,
+				NextOffset: nextOffset,
+				HasMore:    nextOffset < total,
+				Encoding:   "utf-8",
+			}
+			if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+				page.Encoding = "hex"
+				page.Data = hex.EncodeToString(data)
+			} else {
+				page.Data = string(data)
+			}
+			encoded, err := json.Marshal(page)
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("encode blob page: %v", err)), nil
+			}
+			return actool.Text(string(encoded)), nil
+		},
+	})
+	return []actool.CoreTool{search, get, blob}
 }
 
 // SeedToolMetas returns the traffic tools built on a ZERO receiver, for seeding the
