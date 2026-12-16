@@ -458,6 +458,12 @@ func (l *loop) run() {
 						l.record(bm, llm.Usage{})
 					}
 					l.stopHookActive = true
+					if repeatable, ok := l.in.Hooks.(interface{ RepeatStop() bool }); ok && repeatable.RepeatStop() {
+						// Hooks that own a bounded retry budget (e.g. the
+						// thinking-only nudge) may fire on consecutive empty
+						// turns. The hook enforces its own cap.
+						l.stopHookActive = false
+					}
 					l.lastContinue = ContinueStopHookBlocking
 					continue
 				}

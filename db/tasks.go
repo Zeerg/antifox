@@ -24,6 +24,14 @@ type Task struct {
 	DeadlineAt     *time.Time `json:"deadline_at,omitempty"`  // = first_run_at + timeout_seconds; nil = unlimited or not yet run
 	// Egress proxy choice: ''=follow global | 'direct'=force direct | 'proxy'=use global proxy. Sets the MITM upstream while the task runs.
 	Egress string `json:"egress,omitempty"`
+	// PlanHeartbeatSeconds enables timer-driven planner rounds when positive.
+	// Zero (the default) disables heartbeat LLM calls.
+	PlanHeartbeatSeconds int `json:"plan_heartbeat_seconds"`
+	// Truthful execution lifecycle fields (see task_lifecycle.go).
+	StartedAt       *time.Time `json:"started_at,omitempty"`
+	HeartbeatAt     *time.Time `json:"heartbeat_at,omitempty"`
+	RunToken        string     `json:"run_token,omitempty"`
+	LifecycleReason string     `json:"lifecycle_reason,omitempty"`
 }
 
 // IsTerminal reports whether a task status is a terminal (finished) state.
@@ -72,11 +80,11 @@ RETURNING id, status, paused, created_at`, name, description, goal, expID, llmPr
 	return t, tx.Commit()
 }
 
-const taskCols = `id, description, goal, exploration_id, status, paused, llm_profile_id, COALESCE(parent_ref,''), created_at, completed_at, COALESCE(timeout_seconds,0), first_run_at, deadline_at, COALESCE(name,''), COALESCE(egress,'')`
+const taskCols = `id, description, goal, exploration_id, status, paused, llm_profile_id, COALESCE(parent_ref,''), created_at, completed_at, COALESCE(timeout_seconds,0), first_run_at, deadline_at, COALESCE(name,''), COALESCE(egress,''), COALESCE(plan_heartbeat_seconds,0), started_at, heartbeat_at, COALESCE(run_token,''), COALESCE(lifecycle_reason,'')`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.LLMProfileID, &t.ParentRef, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.FirstRunAt, &t.DeadlineAt, &t.Name, &t.Egress); err != nil {
+	if err := sc.Scan(&t.ID, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.LLMProfileID, &t.ParentRef, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.FirstRunAt, &t.DeadlineAt, &t.Name, &t.Egress, &t.PlanHeartbeatSeconds, &t.StartedAt, &t.HeartbeatAt, &t.RunToken, &t.LifecycleReason); err != nil {
 		return nil, err
 	}
 	return &t, nil
@@ -193,6 +201,23 @@ func (d *DB) UpdateTask(id int64, name, description, goal, egress string, timeou
 	_, err := d.Exec(`UPDATE tasks
 	   SET name=$2, description=$3, goal=$4, timeout_seconds=$5, llm_profile_id=$6, egress=$7
 	 WHERE id=$1`, id, name, description, goal, timeoutSeconds, llmProfileID, egress)
+	return err
+}
+
+// MinPlanHeartbeatSeconds is the shortest enabled heartbeat interval. It keeps
+// an accidental configuration from turning periodic planning into an LLM spin loop.
+const MinPlanHeartbeatSeconds = 60
+
+// SetPlanHeartbeatSeconds persists the optional planner heartbeat. Zero disables
+// it. Enabled intervals below the safety floor are raised to that floor.
+func (d *DB) SetPlanHeartbeatSeconds(id int64, seconds int) error {
+	if seconds < 0 {
+		seconds = 0
+	}
+	if seconds > 0 && seconds < MinPlanHeartbeatSeconds {
+		seconds = MinPlanHeartbeatSeconds
+	}
+	_, err := d.Exec(`UPDATE tasks SET plan_heartbeat_seconds=$2 WHERE id=$1`, id, seconds)
 	return err
 }
 

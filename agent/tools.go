@@ -24,6 +24,9 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 		var p map[string]any
 		_ = json.Unmarshal(n.Payload, &p)
 		m := map[string]any{"id": n.ID, "summary": p["summary"], "state": n.State}
+		if n.State == "exhausted" || n.State == "blocked" {
+			m["continuation_eligible"] = true
+		}
 		// asset_ids is the structured "which assets this direction covers" signal for
 		// dedup; fall back to legacy payload keys (target_ids plural, then target_id
 		// single) so intents stored before the rename still surface their anchors.
@@ -74,6 +77,9 @@ type ToolSet struct {
 	// re-planned promptly (currently: a new hint). nil = no wake (the hint is still
 	// stored and read on the next round triggered by other events). debounced.
 	notify func()
+	// notifyHint carries a successfully persisted batch as one rich planner event.
+	// When nil, notify preserves the legacy generic wake behavior.
+	notifyHint func(texts []string)
 	// kb, if set, enables search_knowledge / list_knowledge_categories over the
 	// two-layer knowledge base (global + this task). nil = tools report "not enabled".
 	kb *knowledge.Service
@@ -82,11 +88,22 @@ type ToolSet struct {
 	// links without view-time guessing). Input = the raw reproduction JSON; returns the
 	// same shape with each step's exchange_id filled where it matched. nil = skip.
 	resolveTraffic func(taskID int64, repro json.RawMessage) json.RawMessage
+	// notifyFinding wakes the planner after the finding and reproduction are stored.
+	notifyFinding func(intentID int64, summary string)
 }
 
 // SetNotify wires the planner-wake callback (see ToolSet.notify). Set by callers
 // that hold the task handle (main-agent chat, cross-task orchestration).
 func (t *ToolSet) SetNotify(fn func()) { t.notify = fn }
+
+// SetHintNotifier wires rich hint deltas. It takes precedence over SetNotify for
+// hint writes so a batch cannot produce both rich and generic wake-ups.
+func (t *ToolSet) SetHintNotifier(fn func(texts []string)) { t.notifyHint = fn }
+
+// SetFindingNotifier wires the mid-worker planner wake for newly stored findings.
+func (t *ToolSet) SetFindingNotifier(fn func(intentID int64, summary string)) {
+	t.notifyFinding = fn
+}
 
 // EnrichTrigger is the enrichment engine seen from the tool layer (see package
 // enrich). Kept as an interface here to avoid coupling agent → enrich.
@@ -258,7 +275,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	{
 		out := map[string]any{}
 		// goals summary folded in so the planner needn't call list_goals each round.
-		goals, _ := t.ts.ListByKind(db.KindGoal, 100)
+		goals, _ := t.ts.ListAllByKind(db.KindGoal)
 		gsum := make([]map[string]any, 0, len(goals))
 		for _, g := range goals {
 			var p map[string]any
@@ -296,7 +313,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 		fr, _ := t.ts.Frontier(100)
 		out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf)
-		all, _ := t.ts.ListByKind(db.KindIntent, 300)
+		all, _ := t.ts.ListAllByKind(db.KindIntent)
 		var running, recentDone []*db.Node
 		for _, n := range all {
 			switch n.State {
@@ -310,15 +327,23 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 		out["running_intents"] = compactIntents(running, parentsOf, yieldsOf)
 		out["recent_done_intents"] = compactIntents(recentDone, parentsOf, yieldsOf)
-		out["frontier_open"] = len(fr)
+		if total, err := t.ts.CountFinishedIntents(); err == nil {
+			out["done_intents_total"] = total
+		}
+		if openCount, err := t.ts.CountByKindState(db.KindIntent, "open"); err == nil {
+			out["frontier_open"] = openCount
+		} else {
+			out["frontier_open"] = len(fr)
+		}
 		// findings (confirmed vulns) and facts (worker exploration results) are
 		// now distinct node kinds. recent_facts surfaces fact summaries (esp.
 		// negative results) so the planner sees them in one call; full content
 		// via node_detail(id).
-		vulnNodes, _ := t.ts.ListByKind(db.KindFinding, 1000)
-		factNodes, _ := t.ts.ListByKind(db.KindFact, 1000) // newest first
-		out["findings"] = len(vulnNodes)                   // confirmed vulnerability count (goal judging reads this)
-		out["facts"] = len(factNodes)                      // exploration fact/conclusion count (incl. negative conclusions)
+		vulnCount, _ := t.ts.CountByKind(db.KindFinding)
+		factCount, _ := t.ts.CountByKind(db.KindFact)
+		factNodes, _ := t.ts.ListAllByKind(db.KindFact) // newest first
+		out["findings"] = vulnCount                     // confirmed vulnerability count (goal judging reads this)
+		out["facts"] = factCount                        // exploration fact/conclusion count (incl. negative conclusions)
 		recentFacts := make([]map[string]any, 0, 20)
 		for _, n := range factNodes {
 			if len(recentFacts) >= 20 {
@@ -538,7 +563,7 @@ func (t *ToolSet) listGoals() actool.CoreTool {
 	return readTool("list_goals", "List this task's goal nodes and their status (open/met) for judging achievement.",
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
-			g, _ := t.ts.ListByKind(db.KindGoal, 100)
+			g, _ := t.ts.ListAllByKind(db.KindGoal)
 			return jsonResult(g)
 		})
 }
@@ -669,6 +694,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				return actool.Errorf("report_finding requires a task context (exploration store not initialized)"), nil
 			}
 			t.writes.Findings++
+			if t.notifyFinding != nil {
+				t.notifyFinding(pid(a.IntentID), a.Summary)
+			}
 			return actool.Text(fmt.Sprintf("finding recorded: %d", id)), nil
 		})
 }
@@ -792,11 +820,7 @@ func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
 			anchors = append(anchors, tid)
 		}
 	}
-	id, err := t.ts.AddNode(db.KindHint, map[string]any{"text": it.Text}, 0, "active", "human", anchors)
-	if err == nil && t.notify != nil {
-		t.notify() // wake the planner so the new hint is read promptly (debounced)
-	}
-	return id, err
+	return t.ts.AddNode(db.KindHint, map[string]any{"text": it.Text}, 0, "active", "human", anchors)
 }
 
 func (t *ToolSet) addHint() actool.CoreTool {
@@ -821,6 +845,7 @@ func (t *ToolSet) addHint() actool.CoreTool {
 
 			ids := make([]int64, len(items))
 			errs := map[string]string{}
+			createdTexts := make([]string, 0, len(items))
 			for i, it := range items {
 				id, err := t.addOneHint(it)
 				if err != nil {
@@ -828,6 +853,14 @@ func (t *ToolSet) addHint() actool.CoreTool {
 					continue
 				}
 				ids[i] = id
+				createdTexts = append(createdTexts, it.Text)
+			}
+			if len(createdTexts) > 0 {
+				if t.notifyHint != nil {
+					t.notifyHint(createdTexts)
+				} else if t.notify != nil {
+					t.notify()
+				}
 			}
 
 			if !batch { // single: keep the original return shape

@@ -45,19 +45,77 @@ type Task struct {
 	LLMProfileID *int64 `json:"llm_profile_id,omitempty"` // LLM profile for this task's planner/worker; nil = global active profile
 	Status       string `json:"status"`                   // persisted lifecycle status (done/failed/timeout are terminal; empty/other is derived from runtime state)
 	// task-level timeout (see the task-timeout design doc). DeadlineAt/FirstRunAt are unix seconds, 0 = unset/never ran.
-	TimeoutSeconds int                    `json:"timeout_seconds"`
-	FirstRunAt     int64                  `json:"first_run_at,omitempty"`
-	DeadlineAt     int64                  `json:"deadline_at,omitempty"`
-	Egress         string                 `json:"egress,omitempty"` // egress proxy: '' = follow global | 'direct' = direct | 'proxy' = global proxy
-	Store          *pgdb.ExplorationStore `json:"-"`
-	Guard          *guard.Guard           `json:"-"`
-	notify         chan struct{}
+	TimeoutSeconds  int                    `json:"timeout_seconds"`
+	FirstRunAt      int64                  `json:"first_run_at,omitempty"`
+	DeadlineAt      int64                  `json:"deadline_at,omitempty"`
+	Egress          string                 `json:"egress,omitempty"` // egress proxy: '' = follow global | 'direct' = direct | 'proxy' = global proxy
+	Store           *pgdb.ExplorationStore `json:"-"`
+	Guard           *guard.Guard           `json:"-"`
+	notify          chan struct{}
+	heartbeatConfig chan struct{}
+	guardOnce       sync.Once
+	pauseMu         sync.RWMutex
+	// planHeartbeatSeconds=0 disables timer-driven planner LLM calls. Access is
+	// synchronized because API reconfiguration races the planner loop and JSON DTOs.
+	heartbeatMu          sync.RWMutex
+	planHeartbeatSeconds int
+	// Truthful lifecycle fields mirrored from the persisted task row. The DB is
+	// the source of truth; these keep raw task JSON and DTOs consistent without
+	// a reload.
+	StartedAt       *time.Time `json:"started_at,omitempty"`
+	HeartbeatAt     *time.Time `json:"heartbeat_at,omitempty"`
+	RunToken        string     `json:"-"`
+	LifecycleReason string     `json:"lifecycle_reason,omitempty"`
 
-	// doneIntents accumulates the ids of intents that completed since the last
-	// planning round consumed them. The debounce coalesces a burst of completions
-	// into one round, so several ids may pile up before drainDone() clears them.
-	doneMu      sync.Mutex
-	doneIntents []int64
+	// pendingTriggers accumulates concrete graph deltas until the next planning
+	// round consumes them. Debouncing coalesces bursts without losing event detail.
+	trigMu          sync.Mutex
+	pendingTriggers []agent.TriggerEvent
+}
+
+func (t *Task) setPaused(paused bool) {
+	t.pauseMu.Lock()
+	t.Paused = paused
+	t.pauseMu.Unlock()
+}
+
+func (t *Task) isPaused() bool {
+	t.pauseMu.RLock()
+	defer t.pauseMu.RUnlock()
+	return t.Paused
+}
+
+func (t *Task) heartbeatSeconds() int {
+	t.heartbeatMu.RLock()
+	defer t.heartbeatMu.RUnlock()
+	return t.planHeartbeatSeconds
+}
+
+func (t *Task) setHeartbeatSeconds(seconds int) {
+	if seconds < 0 {
+		seconds = 0
+	}
+	if seconds > 0 && seconds < pgdb.MinPlanHeartbeatSeconds {
+		seconds = pgdb.MinPlanHeartbeatSeconds
+	}
+	t.heartbeatMu.Lock()
+	t.planHeartbeatSeconds = seconds
+	t.heartbeatMu.Unlock()
+}
+
+// MarshalJSON keeps the heartbeat field consistent with live reconfiguration
+// while retaining the existing task DTO shape.
+func (t *Task) MarshalJSON() ([]byte, error) {
+	type taskAlias Task
+	return json.Marshal(&struct {
+		*taskAlias
+		Paused               bool `json:"paused"`
+		PlanHeartbeatSeconds int  `json:"plan_heartbeat_seconds"`
+	}{
+		taskAlias:            (*taskAlias)(t),
+		Paused:               t.isPaused(),
+		PlanHeartbeatSeconds: t.heartbeatSeconds(),
+	})
 }
 
 // Manager owns the PostgreSQL data source (asset graph + every task's exploration
@@ -626,7 +684,7 @@ func unixOrZero(t *time.Time) int64 {
 }
 
 func (m *Manager) taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore) *Task {
-	return &Task{
+	t := &Task{
 		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
 		Name:        pt.Name,
 		Description: pt.Description, Goal: pt.Goal, CreatedAt: pt.CreatedAt.Unix(), Paused: pt.Paused,
@@ -634,8 +692,47 @@ func (m *Manager) taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore) *Task 
 		LLMProfileID:   pt.LLMProfileID,
 		TimeoutSeconds: pt.TimeoutSeconds, FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Egress: pt.Egress,
-		Store:  store, Guard: m.newGuard(m.interceptor), notify: make(chan struct{}, 1),
+		Store:  store, Guard: m.newGuard(m.interceptor), notify: make(chan struct{}, 1), heartbeatConfig: make(chan struct{}, 1),
+		StartedAt:       pt.StartedAt,
+		HeartbeatAt:     pt.HeartbeatAt,
+		RunToken:        pt.RunToken,
+		LifecycleReason: pt.LifecycleReason,
 	}
+	t.setHeartbeatSeconds(pt.PlanHeartbeatSeconds)
+	return t
+}
+
+// SyncTaskHandleFromPG refreshes a live task handle's persisted lifecycle
+// fields from the tasks row. It returns the handle unchanged if the row cannot
+// be loaded.
+func (m *Manager) SyncTaskHandleFromPG(id string) *Task {
+	if m == nil || m.pg == nil {
+		return nil
+	}
+	t, ok := m.Task(id)
+	if !ok || t == nil {
+		return nil
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return t
+	}
+	pt, err := m.pg.GetTask(n)
+	if err != nil || pt == nil {
+		return t
+	}
+	m.mu.Lock()
+	if cur := m.tasks[id]; cur != nil {
+		cur.Status = pt.Status
+		cur.CompletedAt = unixOrZero(pt.CompletedAt)
+		cur.setPaused(pt.Paused)
+		cur.StartedAt = pt.StartedAt
+		cur.HeartbeatAt = pt.HeartbeatAt
+		cur.RunToken = pt.RunToken
+		cur.LifecycleReason = pt.LifecycleReason
+	}
+	m.mu.Unlock()
+	return t
 }
 
 // CreateTask creates a task + its exploration and makes it active.
@@ -652,6 +749,31 @@ func (m *Manager) CreateTask(name, description, goal, egress string, llmProfileI
 	m.mu.Unlock()
 	m.applyTaskEgress(t.ID) // the new task becomes active → set the MITM upstream from its egress choice
 	return t, nil
+}
+
+// SetPlanHeartbeatSeconds updates the persisted heartbeat and live task handle,
+// then nudges the planner loop to rearm its timer without an extra LLM round.
+func (m *Manager) SetPlanHeartbeatSeconds(id string, seconds int) error {
+	numericID, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return fmt.Errorf("parse task id %q: %w", id, err)
+	}
+	if err := m.pg.SetPlanHeartbeatSeconds(numericID, seconds); err != nil {
+		return fmt.Errorf("set planner heartbeat for task %s: %w", id, err)
+	}
+	m.mu.Lock()
+	task := m.tasks[id]
+	if task != nil {
+		task.setHeartbeatSeconds(seconds)
+	}
+	m.mu.Unlock()
+	if task != nil && task.heartbeatConfig != nil {
+		select {
+		case task.heartbeatConfig <- struct{}{}:
+		default:
+		}
+	}
+	return nil
 }
 
 // applyTaskEgress sets the MITM upstream per a task's egress choice, resolved against the
@@ -814,6 +936,132 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 	return nil
 }
 
+// TaskByExploration returns the live task handle owning an exploration id.
+func (m *Manager) TaskByExploration(expID int64) *Task {
+	if m == nil || expID <= 0 {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, t := range m.tasks {
+		if t != nil && t.ExpID == expID {
+			return t
+		}
+	}
+	return nil
+}
+
+// BeginTaskRun installs a fresh run token and marks the task running. The
+// in-memory Task handle is updated to match the persisted lifecycle row.
+func (m *Manager) BeginTaskRun(id, token string) (bool, error) {
+	if m == nil || m.pg == nil || token == "" {
+		return false, nil
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return false, err
+	}
+	ok, err := m.pg.BeginTaskExecution(n, token)
+	if err != nil || !ok {
+		return ok, err
+	}
+	now := time.Now()
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil {
+		t.Status = "running"
+		t.CompletedAt = 0
+		t.RunToken = token
+		t.LifecycleReason = ""
+		if t.StartedAt == nil {
+			started := now
+			t.StartedAt = &started
+		}
+		hb := now
+		t.HeartbeatAt = &hb
+	}
+	m.mu.Unlock()
+	return true, nil
+}
+
+// HeartbeatTaskRun refreshes the task heartbeat only for the current token.
+func (m *Manager) HeartbeatTaskRun(id, token string) (bool, error) {
+	if m == nil || m.pg == nil || token == "" {
+		return false, nil
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return false, err
+	}
+	return m.pg.HeartbeatTask(n, token)
+}
+
+// TransitionTaskRun applies a token-fenced lifecycle transition and mirrors the
+// resulting status on the live Task handle. An empty token is a valid fence for
+// legacy rows whose persisted run_token is empty; the DB CAS still requires an
+// exact match, so it can never overwrite a newer run.
+func (m *Manager) TransitionTaskRun(id string, from []string, to, reason, token string) (bool, error) {
+	if m == nil || m.pg == nil {
+		return false, nil
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return false, err
+	}
+	ok, err := m.pg.TransitionTaskStatus(n, from, to, reason, token)
+	if err != nil || !ok {
+		return ok, err
+	}
+	now := time.Now()
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil {
+		t.Status = to
+		t.LifecycleReason = reason
+		if to == "running" {
+			if t.StartedAt == nil {
+				started := now
+				t.StartedAt = &started
+			}
+			hb := now
+			t.HeartbeatAt = &hb
+		}
+		if pgdb.IsTerminal(to) {
+			if t.CompletedAt == 0 {
+				t.CompletedAt = now.Unix()
+			}
+		} else {
+			t.CompletedAt = 0
+		}
+	}
+	m.mu.Unlock()
+	if pgdb.IsTerminal(to) {
+		m.emitTaskStopped(id, to)
+	}
+	return true, nil
+}
+
+// MarkTaskInterrupted transitions a running task owned by token to interrupted.
+func (m *Manager) MarkTaskInterrupted(id, token, reason string) (bool, error) {
+	if m == nil || m.pg == nil || token == "" {
+		return false, nil
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return false, err
+	}
+	ok, err := m.pg.MarkTaskInterrupted(n, token, reason)
+	if err != nil || !ok {
+		return ok, err
+	}
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil {
+		t.Status = "interrupted"
+		t.LifecycleReason = reason
+		t.CompletedAt = 0
+	}
+	m.mu.Unlock()
+	return true, nil
+}
+
 // ReactivateTask brings a stopped/finished task back to a runnable state ("continue run")
 // on both PG and the in-memory handle. Caller then kicks the engine (Rerun).
 func (m *Manager) ReactivateTask(id string) error {
@@ -830,7 +1078,7 @@ func (m *Manager) ReactivateTask(id string) error {
 		t.CompletedAt = 0
 		t.FirstRunAt = 0
 		t.DeadlineAt = 0
-		t.Paused = false
+		t.setPaused(false)
 	}
 	m.mu.Unlock()
 	return nil
@@ -942,24 +1190,75 @@ func (t *Task) Notify() {
 	}
 }
 
-// NotifyDone is Notify plus a hint: intentID just finished and is what triggered
-// this wake-up. The planner reads the accumulated ids next round so it knows
-// which intents' fresh yields to focus on. Ids pile up (debounce) until the
-// round drains them via drainDone.
+// NotifyDone records the completed intent and wakes the planner. Rendering the
+// trigger later adds the intent's state, output conclusion, and yielded fact ids.
 func (t *Task) NotifyDone(intentID int64) {
 	if intentID > 0 {
-		t.doneMu.Lock()
-		t.doneIntents = append(t.doneIntents, intentID)
-		t.doneMu.Unlock()
+		t.trigMu.Lock()
+		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: agent.TriggerDone, IntentID: intentID})
+		t.trigMu.Unlock()
 	}
 	t.Notify()
 }
 
-// drainDone returns and clears the intent ids completed since the last round.
-func (t *Task) drainDone() []int64 {
-	t.doneMu.Lock()
-	defer t.doneMu.Unlock()
-	ids := t.doneIntents
-	t.doneIntents = nil
-	return ids
+// NotifyFinding wakes the planner as soon as a finding is durably recorded,
+// without waiting for the producing worker to finish.
+func (t *Task) NotifyFinding(intentID int64, summary string) {
+	t.trigMu.Lock()
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: agent.TriggerFinding, IntentID: intentID, Detail: summary})
+	t.trigMu.Unlock()
+	t.Notify()
+}
+
+// NotifyHint records strategic human input as a concrete planning delta.
+func (t *Task) NotifyHint(texts []string) {
+	if len(texts) == 0 {
+		return
+	}
+	t.trigMu.Lock()
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: agent.TriggerHint, Hints: append([]string(nil), texts...)})
+	t.trigMu.Unlock()
+	t.Notify()
+}
+
+// NotifyGoal records newly added goals as a concrete planning delta.
+func (t *Task) NotifyGoal(texts []string) {
+	if len(texts) == 0 {
+		return
+	}
+	t.trigMu.Lock()
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: agent.TriggerGoal, Goals: append([]string(nil), texts...)})
+	t.trigMu.Unlock()
+	t.Notify()
+}
+
+// NotifyCancelled records a cancelled intent and its reason.
+func (t *Task) NotifyCancelled(intentID int64, summary, reason string) {
+	if intentID > 0 {
+		t.trigMu.Lock()
+		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: agent.TriggerCancelled, IntentID: intentID, Summary: summary, Detail: reason})
+		t.trigMu.Unlock()
+	}
+	t.Notify()
+}
+
+// drainTriggers returns and clears all deltas accumulated since the last round.
+func (t *Task) drainTriggers() []agent.TriggerEvent {
+	t.trigMu.Lock()
+	defer t.trigMu.Unlock()
+	events := t.pendingTriggers
+	t.pendingTriggers = nil
+	return events
+}
+
+// restoreTriggers puts drained deltas back at the front of the queue when a
+// planning round fails before consuming them. The next round then sees the
+// same graph deltas instead of silently losing them.
+func (t *Task) restoreTriggers(events []agent.TriggerEvent) {
+	if len(events) == 0 {
+		return
+	}
+	t.trigMu.Lock()
+	t.pendingTriggers = append(append([]agent.TriggerEvent(nil), events...), t.pendingTriggers...)
+	t.trigMu.Unlock()
 }

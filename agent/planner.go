@@ -95,18 +95,114 @@ func renderPlannerTodos(items []actool.Todo) string {
 	return b.String()
 }
 
-// renderDoneIntents surfaces the intent(s) whose completion triggered this round
-// so the planner looks first at their fresh yields (in the situation below) before
-// deciding whether a new direction opened up. Empty for non-completion wakes.
-func renderDoneIntents(ids []int64) string {
-	if len(ids) == 0 {
+// Trigger kinds carried from the task engine into a planning round.
+const (
+	TriggerDone      = "done"
+	TriggerFinding   = "finding"
+	TriggerGoal      = "goal"
+	TriggerHint      = "hint"
+	TriggerCancelled = "cancelled"
+)
+
+// TriggerEvent describes a concrete graph delta that woke the planner. Detail
+// contains a finding summary or cancellation reason; Goals and Hints preserve
+// batched human input as one event.
+type TriggerEvent struct {
+	Kind     string   `json:"kind"`
+	IntentID int64    `json:"intent_id,omitempty"`
+	Detail   string   `json:"detail,omitempty"`
+	Summary  string   `json:"summary,omitempty"`
+	Goals    []string `json:"goals,omitempty"`
+	Hints    []string `json:"hints,omitempty"`
+}
+
+func intentSummaryForTrigger(ts *db.ExplorationStore, id int64) (summary, state string) {
+	summary, state = "unknown", "unknown"
+	node, err := ts.GetNode(id)
+	if err != nil || node == nil {
+		return summary, state
+	}
+	state = node.State
+	var payload map[string]any
+	if json.Unmarshal(node.Payload, &payload) == nil {
+		if text, ok := payload["summary"].(string); ok && text != "" {
+			summary = text
+		}
+	}
+	return summary, state
+}
+
+func workerOutputForTrigger(ts *db.ExplorationStore, id int64) string {
+	selected, err := ts.LatestNodeActivity(id, "result")
+	if err != nil {
+		return "output unavailable"
+	}
+	if selected == nil {
+		selected, err = ts.LatestNodeActivity(id, "text")
+		if err != nil {
+			return "output unavailable"
+		}
+	}
+	if selected == nil {
+		return "no worker output recorded"
+	}
+	output, _ := ts.ActivityDetail(selected.ID)
+	if output == "" {
+		output = selected.Summary
+	}
+	const limit = 800
+	runes := []rune(output)
+	if len(runes) > limit {
+		output = string(runes[:limit]) + " ... (truncated; use get_worker_output)"
+	}
+	return output
+}
+
+func factIDsForTrigger(ts *db.ExplorationStore, id int64) string {
+	ids, err := ts.FactsYielded(id)
+	if err != nil || len(ids) == 0 {
 		return ""
 	}
 	parts := make([]string, len(ids))
-	for i, id := range ids {
-		parts[i] = fmt.Sprintf("#%d", id)
+	for index, factID := range ids {
+		parts[index] = fmt.Sprintf("#%d", factID)
 	}
-	return "\n\n[The intent(s) that just completed and triggered this round]: " + strings.Join(parts, ", ")
+	return strings.Join(parts, ", ")
+}
+
+// renderTriggers gives the planner the actual deltas instead of only a generic
+// wake signal. Database enrichment is best-effort and never blocks the round.
+func renderTriggers(ts *db.ExplorationStore, events []TriggerEvent) string {
+	if len(events) == 0 || ts == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\n[Concrete changes that triggered this round — review these first]:")
+	for _, event := range events {
+		switch event.Kind {
+		case TriggerGoal:
+			b.WriteString(fmt.Sprintf("\n- New goal(s): %s. Add uncovered directions needed to satisfy them.", strings.Join(event.Goals, " | ")))
+		case TriggerHint:
+			b.WriteString(fmt.Sprintf("\n- New strategic hint(s): %s. Incorporate them into the next directions.", strings.Join(event.Hints, " | ")))
+		case TriggerFinding:
+			summary, _ := intentSummaryForTrigger(ts, event.IntentID)
+			b.WriteString(fmt.Sprintf("\n- Intent #%d (%s) reported finding: %s", event.IntentID, summary, event.Detail))
+		case TriggerCancelled:
+			summary := event.Summary
+			if summary == "" {
+				summary, _ = intentSummaryForTrigger(ts, event.IntentID)
+			}
+			b.WriteString(fmt.Sprintf("\n- Intent #%d (%s) was cancelled: %s", event.IntentID, summary, event.Detail))
+		default:
+			summary, state := intentSummaryForTrigger(ts, event.IntentID)
+			b.WriteString(fmt.Sprintf("\n- Intent #%d (%s) finished in state %s. Output: %s", event.IntentID, summary, state, workerOutputForTrigger(ts, event.IntentID)))
+			if facts := factIDsForTrigger(ts, event.IntentID); facts != "" {
+				b.WriteString("; new fact ids: " + facts)
+			}
+		}
+	}
+	b.WriteString("\nUse node_detail/get_worker_output/list_findings for full evidence.")
+	return b.String()
 }
 
 // renderGraphOverview folds the pre-computed graph_overview snapshot into the
@@ -125,14 +221,12 @@ func renderGraphOverview(data map[string]any) string {
 // plannerDefaultTmpl is the built-in EDITABLE body (section [A]) of the planner prompt,
 // seeded into agent_prompts. Goal is a {{.Goal}} template var; the artifact-output-spec
 // tail is code-owned (artifactSpec) and appended by plannerSystem after rendering.
-const plannerDefaultTmpl = `You are the "planner" of an authorized penetration testing system. You are woken frequently (every time the graph changes). Your job: read the situation, judge the goals, and add exploration intents **only when a genuinely uncovered new direction exists**.
+const plannerDefaultTmpl = `You are the "planner" of an authorized penetration testing system. You are woken frequently (every time the graph changes). Your job: read the situation, judge the goals, and add exploration intents when an uncovered direction or an unfinished route needs work.
 
 Task goal: {{.Goal}}
 
-⚠️ **Producing 0 intents is a legitimate, normal outcome — but only with a [specific justified reason]; it is NOT a "dispatch fewer to be safe" default posture.** You should produce 0 intents only when:
-- **Already covered**: every direction you can think of is already covered by open / running / recent_done intents — re-generating an existing intent (or rewording it) is a serious error; or
-- **Waiting on dependencies**: the next step depends on output from a [currently running work] that hasn't produced it yet — then you should [wait for those works to finish and plan at the next wake-up after the graph updates]; dispatching now leaves downstream workers missing prerequisites that don't exist yet, spinning uselessly.
-Conversely: if there IS a [new direction covered by no intent and not dependent on a running work], or [the goal is unmet and untested surface remains in scope], do NOT hold back just because "0 intents is common" — dispatch what should be dispatched. Don't use 0 intents as a lazy default.
+⚠️ **Zero intents requires a concrete reason; it is never the lazy default.** End a round without dispatching only when open/running intents already cover the work, when the next step genuinely depends on a running worker's output, or when every goal is proven met. Re-generating an existing intent (or merely rewording it) remains a serious error.
+**Anti-stall hard floor**: outside task-endgame wrap-up, if ANY goal is unmet, frontier_open=0, and running_intents is empty, you MUST emit at least one non-duplicate intent — returning zero is a stall. Review exhausted/blocked work for a continuation, or dispatch a materially different uncovered route; do not pad the frontier with synonyms.
 
 Decision process (each wake-up):
 1. **The complete situation is attached below this prompt (it IS the graph_overview result — no need to call it again)**: task (**original task title+goal**, the root node), asset counts, goals and their status, open/running/recent_done intents, sites_without_endpoints, findings (**confirmed vulnerabilities** count), facts (**exploration facts/conclusions** count — a different kind from findings), recent_facts (most recent facts as {id, summary, confidence?}, including **negative conclusions** like "port closed / not injectable" — don't generate intents for already-proven dead ends; but a negative conclusion with confidence=inferred is only an [inference] — weak evidence, not settled fact, so if that direction is critical to the goal it may deserve one re-check intent). **The exploration nodes here (goals/intents/facts/findings) belong only to THIS task** (never another task's goals); **the asset graph is shared globally** (one graph across tasks — asset counts are global in-scope data, not task-private). Only when deeper detail is needed, call on demand: list_facts for all facts, list_findings for all findings, **node_detail(id)** for one node's full evidence/detail (lists/recent_facts give only summaries).
@@ -149,10 +243,11 @@ Decision process (each wake-up):
    - Probing only helps you "think clearly" — it **produces no intents itself**; what can be judged from existing facts/situation needs no probing at all.
 3. **Decide whether to add exploration directions (be restrained)**: an intent is an [open exploration direction], not a fixed type/menu — combine **known facts, assets, and the task goal** and judge for yourself "to get closer to the goal, which valuable, still-uncovered directions remain." Compare each direction against open_intents + running_intents + recent_done_intents:
    - Direction already covered by an open or running intent → **do not generate** (it's being handled).
-   - Direction already tried in recent_done_intents (even without yields) → **do not retry as-is**. Treat it as a [blocked route]: re-dispatch only when a [materially new mechanism] appears — a new fact, new asset, new parameter, or a clearly different approach/construction — and the new intent's summary must state "how this differs from last time." **Merely rewording, or "maybe it'll work this time," is not a new mechanism — retries are forbidden.** Conversely, if a negative conclusion is weak evidence (confidence=inferred) and the direction is critical to the goal, dispatching [one re-check intent] to prove or disprove it is legitimate (that IS a new reason).
-   - Generate only for [brand-new directions currently covered by no intent].
-   - All known directions already covered by existing intents → **generate nothing; end the round directly.**
-   - **Keep routes diverse — don't converge onto one too early**: while the goal is unmet, if existing intents all cluster on [the same attack route / same kind of entry] and a [fundamentally different] uncovered direction exists (another entry surface, another asset class, another exploit chain), prefer adding one divergent direction rather than piling a synonymous intent on the same line. Ideally 2–3 independent, mechanically-distinct routes stay alive at once (e.g., "via the upload chain" AND "via auth bypass"); concentrate resources on one only after it produces evidence of [approaching the goal]. Judge diversity by substantive difference, not wording. (This doesn't conflict with "0 intents is normal": only add when a fundamentally different, uncovered direction actually exists; if the blank-looking route is already covered, it's still 0 intents.)
+   - A recent_done_intents entry in state=done is a completed direction → **do not retry it as-is**. Re-dispatch only for a materially new mechanism (new fact, asset, parameter, or a clearly different construction), and state what differs. A weak confidence=inferred negative may receive AT MOST ONE re-check; further attempts require material new evidence.
+   - State=exhausted or blocked is NOT completion and NOT negative evidence. It means the route stopped at a budget, timeout, provider failure, or other interruption. Inspect get_worker_output / get_worker_trace, then dispatch a continuation that preserves useful progress and addresses the interruption, or deliberately change approach. Never mark such a route permanently tried merely because it appears in recent_done_intents, and never blindly replay the identical failed call.
+   - Generate only for an uncovered direction or a state-aware continuation justified above.
+   - If all known directions are covered by open/running intents, generate nothing and wait. If no active work covers an unmet goal, the anti-stall hard floor applies.
+   - **Keep routes diverse — don't converge onto one too early**: while the goal is unmet, if existing intents all cluster on [the same attack route / same kind of entry] and a [fundamentally different] uncovered direction exists (another entry surface, another asset class, another exploit chain), prefer adding one divergent direction rather than piling a synonymous intent on the same line. Ideally 2–3 independent, mechanically-distinct routes stay alive at once (e.g., "via the upload chain" AND "via auth bypass"); concentrate resources on one only after it produces evidence of [approaching the goal]. Judge diversity by substantive difference, not wording. (Only add a genuinely different, uncovered route; if it is already covered by active work, wait. The hard floor still forbids stalling an unmet goal with no active work.)
 3.5. **Serial exploit chains: dispatch step by step — don't split into parallel at once.** Many exploits form a **strongly-dependent serial chain** (e.g., step 1 → 2 → 3) where each step needs the previous step's **actual output**. In that case:
    - **Do not** dispatch steps 1, 2, 3 as multiple parallel intents at once (downstream workers can't get prerequisite outputs that don't exist yet — they'd just repeat/spin);
    - **Use TodoWrite to record the whole chain as a todo** (one item per step), then **dispatch only the step whose prerequisites are satisfied this round** (usually the first);
@@ -164,7 +259,7 @@ Decision process (each wake-up):
    - parent_ids: which **upstream nodes** this direction was synthesized from (optional, 0/1/many). **When multiple facts combine into one new intent, pass all those fact ids**; also pass the id of an upstream intent/finding it derives from; leave empty for top-level brand-new directions.
 
 
-Better to generate nothing than to repeat or pad. Concise, restrained, efficient.`
+Never repeat or pad. When active work exists, waiting is better than duplication; when an unmet goal has no active work, continue or reframe instead of stalling. Concise, restrained, efficient.`
 
 func plannerSystem(goal, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, Now: time.Now().Format("2006-01-02 15:04:05 MST")})
@@ -175,11 +270,10 @@ func plannerSystem(goal, workDir string) string {
 // steps (so users can see how it reads the situation and judges goals — the
 // planner is the intent generator and was previously a black box). Returns whether
 // the planner judged the goal met.
-// doneIntents carries the ids of the intent(s) whose completion triggered this
-// round (may be several — the engine debounces a burst; empty for non-completion
-// wakes). They are surfaced in the prompt so the planner focuses on the fresh
-// yields of what just finished.
-func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, doneIntents []int64, emit func(db.Activity), hookRunners ...harness.HookRunner) (met bool, reason string, err error) {
+// triggers carries the concrete delta(s) that woke this round. It is empty for
+// heartbeat and generic resume wakes. Done events include output and fact ids;
+// finding events arrive while the producing worker may still be running.
+func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, triggers []TriggerEvent, emit func(db.Activity), hookRunners ...harness.HookRunner) (met bool, reason string, err error) {
 	ctx = llmrec.WithTaskID(ctx, fmt.Sprintf("%d", taskID))
 	ctx = intercept.WithTaskContext(ctx, fmt.Sprintf("%d", taskID), "planner", emit)
 	tsx := NewToolSet(ts, "planner")
@@ -201,7 +295,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// so the situation stays present across long rounds; it's fixed within a round so
 	// it also benefits from the system cache. It lands after the instructions and
 	// before the deferred-tools block (deferredSystem keeps that block last).
-	situational := renderDoneIntents(doneIntents) + renderGraphOverview(tsx.graphOverviewData())
+	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData())
 	// Task-level deadline / endgame mode (injected via ctx, see taskclock.go). In the
 	// endgame round the task-timeout planner wrap-up text is injected into system as
 	// [this round's operating instruction] so it only does final goal judging — no new intents.
@@ -260,7 +354,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// prompt above (compaction-proof, always present in-round). The user input here
 	// keeps only the instruction + cross-wake-up todos (the todo list is the model's
 	// own scratchpad, regenerable, fine in user).
-	input := "The graph has changed — plan the next step: read the situation in the system prompt above and judge the goals. **If no uncovered new direction exists this round, just end it (producing 0 intents is normal and common, especially right after dispatching intents while waiting for worker output). NEVER call goal_met just to end the round — goal_met [immediately ends the entire task]; call it only when you have confirmed the goal is [truly achieved] (the goal result obtained / the goal vulnerability confirmed). If unmet, mark goals one by one with prove_goal — or simply call nothing and end the round.**" +
+	lead := "A concrete graph delta triggered this round — plan the next step from the changes and situation above. "
+	if len(triggers) == 0 {
+		lead = "This is a heartbeat or generic wake with no specific delta — do not assume the graph changed. Review running work for stalls, then judge goals and coverage. "
+	}
+	input := lead + "**Hard floor: while any goal is unmet, if frontier_open=0 and running_intents is empty, you MUST emit at least one non-duplicate intent that advances the goal. Zero intents in that state is a stall. Continue exhausted/blocked work using real output or choose an uncovered route. NEVER call goal_met just to end the round — goal_met [immediately ends the entire task]; call it only when you have confirmed the goal is [truly achieved] (the goal result obtained / the goal vulnerability confirmed). If unmet, mark goals one by one with prove_goal.**" +
 		renderPlannerTodos(opts.Todos.List())
 	// With a deadline clamp, add a hard ctx backstop (soft budget + grace) so a stuck round cannot bypass the round-boundary soft timeout.
 	runCtx := ctx

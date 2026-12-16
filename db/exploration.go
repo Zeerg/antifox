@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -26,16 +27,21 @@ func utf8Clean(s string) string {
 
 // Node is a typed reasoning node (= old task_nodes). kind ∈ goal|intent|finding|hint.
 type Node struct {
-	ID        int64           `json:"id"`
-	Kind      string          `json:"kind"`
-	Payload   json.RawMessage `json:"payload"`
-	Priority  int             `json:"priority"`
-	State     string          `json:"state"`
-	Origin    string          `json:"origin,omitempty"`
-	Owner     string          `json:"owner,omitempty"`
-	Anchors   []int64         `json:"anchors,omitempty"`
-	CreatedAt time.Time       `json:"created_at"`
+	ID           int64           `json:"id"`
+	Kind         string          `json:"kind"`
+	Payload      json.RawMessage `json:"payload"`
+	Priority     int             `json:"priority"`
+	State        string          `json:"state"`
+	Origin       string          `json:"origin,omitempty"`
+	Owner        string          `json:"owner,omitempty"`
+	DeleteReason string          `json:"delete_reason,omitempty"`
+	Anchors      []int64         `json:"anchors,omitempty"`
+	CreatedAt    time.Time       `json:"created_at"`
 }
+
+// ErrIntentStateConflict reports that an intent changed state between an
+// operator's read and a compare-and-set lifecycle transition.
+var ErrIntentStateConflict = errors.New("intent state conflict")
 
 // Activity is one worker execution step (= old task_activity).
 type Activity struct {
@@ -49,7 +55,8 @@ type Activity struct {
 	Summary   string    `json:"summary,omitempty"`
 	Detail    string    `json:"-"` // full blob; lazy-loaded, omitted from list payloads
 	CreatedAt time.Time `json:"created_at"`
-	// Token usage — set only on the terminal kind='result' record; nil elsewhere.
+	// Token usage — set on the terminal kind='result' record and on intermediate
+	// retry kind='attempt' records; nil elsewhere.
 	InputTokens      *int `json:"input_tokens,omitempty"`
 	OutputTokens     *int `json:"output_tokens,omitempty"`
 	CacheReadTokens  *int `json:"cache_read_tokens,omitempty"`
@@ -74,8 +81,9 @@ type DailyTokenBucket struct {
 }
 
 // TokenDailyAll aggregates token consumption by calendar day (UTC) for the
-// past `days` days across all explorations. Only kind='result' rows carry token
-// counts (the terminal per-run summary), so there is no double-counting.
+// past `days` days across all explorations. Terminal result rows and
+// intermediate retry attempt rows each carry usage for a distinct execution
+// attempt; live cumulative 'usage' rows are excluded to avoid double-counting.
 func (d *DB) TokenDailyAll(days int) ([]DailyTokenBucket, error) {
 	if days <= 0 {
 		days = 30
@@ -86,7 +94,7 @@ func (d *DB) TokenDailyAll(days int) ([]DailyTokenBucket, error) {
 		       COALESCE(SUM(output_tokens), 0),
 		       COALESCE(SUM(cache_read_tokens), 0)
 		FROM activity
-		WHERE kind = 'result'
+		WHERE kind IN ('result','attempt')
 		  AND created_at >= NOW() - ($1 * INTERVAL '1 day')
 		GROUP BY day
 		ORDER BY day`, days)
@@ -135,6 +143,11 @@ func (s *ExplorationStore) Root() (description, goal string, err error) {
 }
 
 // AddNode writes a typed reasoning node with optional anchors to asset ids.
+func lockExplorationGraph(tx *sql.Tx, expID int64) error {
+	_, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, expID)
+	return err
+}
+
 func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
 	raw, _ := json.Marshal(payload)
 	tx, err := s.db.Begin()
@@ -142,6 +155,9 @@ func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority
 		return 0, err
 	}
 	defer tx.Rollback()
+	if err := lockExplorationGraph(tx, s.expID); err != nil {
+		return 0, err
+	}
 	var id int64
 	if err := tx.QueryRow(`
 INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
@@ -192,21 +208,41 @@ func (s *ExplorationStore) Anchor(nodeID, assetID int64) error {
 	if nodeID <= 0 || assetID <= 0 {
 		return nil
 	}
-	_, err := s.db.Exec(`INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, nodeID, assetID)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := lockExplorationGraph(tx, s.expID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, nodeID, assetID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Link adds a typed exploration edge (idempotent).
 func (s *ExplorationStore) Link(from int64, rel string, to int64) error {
-	_, err := s.db.Exec(`
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := lockExplorationGraph(tx, s.expID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
 INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id) VALUES ($1,$2,$3,$4)
-ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, from, rel, to)
-	return err
+ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, from, rel, to); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SetNodeState updates any node's state (never deletes).
 func (s *ExplorationStore) SetNodeState(id int64, state string) error {
-	_, err := s.db.Exec(`UPDATE exploration_nodes SET state=$1 WHERE id=$2 AND exploration_id=$3`, state, id, s.expID)
+	_, err := s.db.Exec(`UPDATE exploration_nodes SET state=$1, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3`, state, id, s.expID)
 	return err
 }
 
@@ -214,32 +250,78 @@ func (s *ExplorationStore) SetNodeState(id int64, state string) error {
 // ResetRunningIntents returns any intent left in 'running' back to 'open' so it
 // is re-claimed. Called on startup: a 'running' intent with no live worker (a
 // backend restart or crashed worker goroutine left it stuck) would otherwise spin
-// forever in the UI. Workers re-run an intent from scratch, so reopening is safe.
+// forever in the UI. Workers resume the persisted transcript, so reopening is safe.
 func (s *ExplorationStore) ResetRunningIntents() (int64, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE intent_runs
+SET state=$1, end_code=$2, ended_at=now(), last_activity_at=now()
+WHERE exploration_id=$3 AND state=$4`,
+		IntentRunInterrupted, "reset_running_intents", s.expID, IntentRunRunning); err != nil {
+		return 0, err
+	}
+	res, err := tx.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, delete_reason='', content_version=content_version+1
 WHERE exploration_id=$1 AND kind='intent' AND state='running'`, s.expID)
 	if err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
 	return n, nil
 }
 
+// ReopenIntent makes one unfinished intent claimable again. Its transcript and
+// graph writes remain intact, so the next worker continues rather than restarts.
+func (s *ExplorationStore) ReopenIntent(id int64) (bool, error) {
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='open', completed_at=NULL, delete_reason='', content_version=content_version+1
+WHERE id=$1 AND exploration_id=$2 AND kind='intent'
+  AND state IN ('blocked','exhausted','stopped')`, id, s.expID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+func intentTerminalState(state string) bool {
+	return state == "done" || state == "blocked" || state == "exhausted" || state == "stopped" || state == "deleted"
+}
+
 func (s *ExplorationStore) SetIntentState(id int64, state string) error {
-	// terminal states stamp completed_at; reopening (back to open/running) clears it.
-	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
+	// Engine lifecycle writers use CompareAndSetIntentState so stale completions
+	// cannot win races.
 	_, err := s.db.Exec(`UPDATE exploration_nodes
-SET state=$1, completed_at = CASE WHEN $4 THEN now() ELSE NULL END
-WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, terminal)
+SET state=$1, delete_reason='', content_version=content_version+1, completed_at = CASE WHEN $4 THEN now() ELSE NULL END
+WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, intentTerminalState(state))
 	return err
 }
 
-const nodeCols = `id, kind, payload, priority, state, COALESCE(origin,''), COALESCE(owner,''), created_at`
+// CompareAndSetIntentState transitions one intent only from expected. It is the
+// concurrency boundary shared by claiming, intervention, and worker settlement.
+func (s *ExplorationStore) CompareAndSetIntentState(id int64, expected, state string) (bool, error) {
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state=$1, delete_reason='', content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`,
+		state, id, s.expID, expected, intentTerminalState(state))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+const nodeCols = `id, kind, payload, priority, state, COALESCE(origin,''), COALESCE(owner,''), COALESCE(delete_reason,''), created_at`
 
 func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 	var n Node
 	var payload []byte
-	if err := sc.Scan(&n.ID, &n.Kind, &payload, &n.Priority, &n.State, &n.Origin, &n.Owner, &n.CreatedAt); err != nil {
+	if err := sc.Scan(&n.ID, &n.Kind, &payload, &n.Priority, &n.State, &n.Origin, &n.Owner, &n.DeleteReason, &n.CreatedAt); err != nil {
 		return nil, err
 	}
 	n.Payload = json.RawMessage(payload)
@@ -270,6 +352,30 @@ WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, l
 	}
 	defer rows.Close()
 	return scanNodes(rows)
+}
+
+// ListAllByKind returns every node of a kind, newest first. Count/state
+// decisions must not silently truncate at an arbitrary page size.
+func (s *ExplorationStore) ListAllByKind(kind string) ([]*Node, error) {
+	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
+WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC`, s.expID, kind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanNodes(rows)
+}
+
+func (s *ExplorationStore) CountByKind(kind string) (int, error) {
+	var count int
+	err := s.db.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind=$2`, s.expID, kind).Scan(&count)
+	return count, err
+}
+
+func (s *ExplorationStore) CountByKindState(kind, state string) (int, error) {
+	var count int
+	err := s.db.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind=$2 AND state=$3`, s.expID, kind, state).Scan(&count)
+	return count, err
 }
 
 // GetNode returns one node of this exploration by id (nil, nil if not found).
@@ -345,6 +451,37 @@ WHERE e.exploration_id=$1 AND e.rel=$2 AND n.kind='finding'`, s.expID, RelYields
 	return out, rows.Err()
 }
 
+// CountFinishedIntents returns the total number of intents that reached a
+// reviewable terminal state. The overview's recent_done_intents is only a window
+// over this total.
+func (s *ExplorationStore) CountFinishedIntents() (int, error) {
+	var count int
+	err := s.db.QueryRow(`SELECT count(*) FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state IN ('done','blocked','exhausted')`, s.expID).Scan(&count)
+	return count, err
+}
+
+// FactsYielded lists fact node ids directly yielded by an intent.
+func (s *ExplorationStore) FactsYielded(intentID int64) ([]int64, error) {
+	rows, err := s.db.Query(`SELECT n.id FROM exploration_edges e
+JOIN exploration_nodes n ON n.id=e.dst_id AND n.exploration_id=e.exploration_id
+WHERE e.exploration_id=$1 AND e.src_id=$2 AND e.rel=$3 AND n.kind='fact'
+ORDER BY n.id`, s.expID, intentID, RelYields)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 // Frontier returns open intents ordered by priority desc then id (FIFO tiebreak).
 func (s *ExplorationStore) Frontier(limit int) ([]*Node, error) {
 	if limit <= 0 {
@@ -361,14 +498,10 @@ ORDER BY priority DESC, id ASC LIMIT $2`, s.expID, limit)
 }
 
 // ClaimIntent atomically moves an open intent to running. Returns true if claimed.
+// Compatibility wrapper around ClaimIntentRun for legacy callers.
 func (s *ExplorationStore) ClaimIntent(id int64, owner string) (bool, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='running', owner=$1
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id, s.expID)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
+	_, claimed, err := s.ClaimIntentRun(id, owner, "", 0)
+	return claimed, err
 }
 
 // Stats returns node counts grouped by kind (for dashboard).
@@ -404,13 +537,14 @@ RETURNING id`, s.expID, a.NodeID, utf8Clean(a.Worker), utf8Clean(a.Kind), utf8Cl
 }
 
 // TokenTotal sums token usage across ALL workers for this exploration (whole-task
-// total). Same source as TokenStatsByWorker (kind='result' rows), just ungrouped.
+// total). Same source as TokenStatsByWorker (result + retry attempt rows), just
+// ungrouped.
 func (s *ExplorationStore) TokenTotal() (TokenUsage, error) {
 	var u TokenUsage
 	err := s.db.QueryRow(`SELECT
 		COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
 		COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0)
-	FROM activity WHERE exploration_id=$1 AND kind='result'`, s.expID).
+	FROM activity WHERE exploration_id=$1 AND kind IN ('result','attempt')`, s.expID).
 		Scan(&u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens)
 	return u, err
 }
@@ -422,7 +556,7 @@ func (d *DB) TokenTotalsAll() (map[int64]TokenUsage, error) {
 	rows, err := d.Query(`SELECT exploration_id,
 		COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
 		COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0)
-	FROM activity WHERE kind='result' GROUP BY exploration_id`)
+	FROM activity WHERE kind IN ('result','attempt') GROUP BY exploration_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -490,12 +624,13 @@ func (d *DB) GoalCountsAll() (map[int64]GoalCounts, error) {
 }
 
 // TokenStatsByWorker sums token usage per worker for this exploration (from the
-// kind='result' records that carry usage). Used by the per-agent token display.
+// kind='result' terminal records and kind='attempt' retry records that carry
+// usage). Used by the per-agent token display.
 func (s *ExplorationStore) TokenStatsByWorker() ([]TokenUsage, error) {
 	rows, err := s.db.Query(`SELECT COALESCE(worker,''),
 		COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
 		COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0)
-	FROM activity WHERE exploration_id=$1 AND kind='result'
+	FROM activity WHERE exploration_id=$1 AND kind IN ('result','attempt')
 	GROUP BY worker ORDER BY worker`, s.expID)
 	if err != nil {
 		return nil, err
@@ -546,6 +681,25 @@ FROM activity WHERE exploration_id=$1 AND id>$2 ORDER BY id LIMIT $3`, s.expID, 
 		out = append(out, a)
 	}
 	return out, cursor, rows.Err()
+}
+
+// LatestNodeActivity returns the newest activity of one kind for an intent.
+// Planner triggers must inspect the tail of long worker logs, not the oldest
+// ActivityList page.
+func (s *ExplorationStore) LatestNodeActivity(nodeID int64, kind string) (*Activity, error) {
+	row := s.db.QueryRow(`SELECT id, node_id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''),
+		COALESCE(tool_use_id,''), is_error, COALESCE(summary,''), created_at,
+		input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+		FROM activity WHERE exploration_id=$1 AND node_id=$2 AND kind=$3 ORDER BY id DESC LIMIT 1`, s.expID, nodeID, kind)
+	var a Activity
+	if err := row.Scan(&a.ID, &a.NodeID, &a.Worker, &a.Kind, &a.Tool, &a.ToolUseID, &a.IsError, &a.Summary, &a.CreatedAt,
+		&a.InputTokens, &a.OutputTokens, &a.CacheReadTokens, &a.CacheWriteTokens); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &a, nil
 }
 
 // activityCols is the shared column list for activity SELECTs feeding scanActivity.

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"antifox/agent"
+	"antifox/db"
 	"antifox/engine/permission"
 	actool "antifox/engine/tool"
 	"antifox/engine/toolidentity"
@@ -165,7 +166,7 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	if s.m.Assets() != nil {
 		tsx.SetAssetStore(s.m.Assets(), s.m.Assets().Companies())
 	}
-	tsx.SetNotify(t.Notify) // hint writes wake this task's planner (no-op for read tools)
+	tsx.SetHintNotifier(t.NotifyHint) // one durable hint batch -> one rich planner wake
 	return pick(tsx).Call(ctx, inner, nil)
 }
 
@@ -184,9 +185,18 @@ func (s *Server) toolListTasks() actool.CoreTool {
 					profName[p.ID] = p.Name
 				}
 			}
+			persisted := map[string]*db.Task{}
+			if pts, err := s.m.PG().ListTasks(); err == nil {
+				for _, pt := range pts {
+					if pt != nil {
+						persisted[strconv.FormatInt(pt.ID, 10)] = pt
+					}
+				}
+			}
 			out := make([]map[string]any, 0)
 			for _, t := range s.m.List() {
-				status := s.deriveTaskStatus(t)
+				pt := persisted[t.ID]
+				status := s.deriveTaskStatusWithPersisted(t, pt)
 				end := lastAct[t.ExpID]
 				if live := s.engine.LastActivity(t.ID); live > end {
 					end = live
@@ -200,6 +210,14 @@ func (s *Server) toolListTasks() actool.CoreTool {
 				row := map[string]any{"id": t.ID, "description": t.Description, "goal": t.Goal, "status": status, "run_seconds": dur}
 				if t.ParentRef != "" {
 					row["parent_ref"] = t.ParentRef
+				}
+				if pt != nil {
+					if pt.LifecycleReason != "" {
+						row["lifecycle_reason"] = pt.LifecycleReason
+					}
+					if pt.HeartbeatAt != nil {
+						row["heartbeat_at"] = pt.HeartbeatAt.Format(time.RFC3339)
+					}
 				}
 				if t.LLMProfileID == nil {
 					row["llm_profile"] = "(active profile)"
@@ -301,7 +319,7 @@ func (s *Server) toolPauseTask() actool.CoreTool {
 			if _, ok := s.m.Task(a.TaskID); !ok {
 				return actool.Errorf("task does not exist: " + a.TaskID), nil
 			}
-			s.engine.Pause(a.TaskID)
+			s.engine.pauseWithCause(a.TaskID, agent.AbortPausedByOrchestrator)
 			return actool.Text("task paused: " + a.TaskID), nil
 		})
 }
@@ -365,19 +383,6 @@ func (s *Server) toolSearchWorkerTraces() actool.CoreTool {
 		})
 }
 
-// deriveTaskStatus mirrors listTasks' status derivation for the list_tasks tool.
-func (s *Server) deriveTaskStatus(t *Task) string {
-	switch {
-	case isTerminalStatus(t.Status):
-		return t.Status
-	case t.Paused || s.engine.IsPaused(t.ID):
-		return "paused"
-	case s.engine.Ready() && s.engine.Started(t.ID):
-		return "running"
-	}
-	return "created"
-}
-
 // orchestrationToolSeeds seeds the cross-task tools into the tools table so they
 // are bindable per-agent (default: bound to nobody — opt-in for orchestration
 // agents). First-insert only, like the traffic seeds.
@@ -410,6 +415,9 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedAgentPrompt("worker", "prompt_reproduction_recipe_v1", "report_finding fills a structured reproduction (recorded inline, requests verbatim-real)")
 	s.reseedAgentPrompt("pentest", "prompt_reproduction_recipe_pentest_v1", "report_finding fills a structured reproduction")
 	s.reseedAgentPrompt("mainagent", "prompt_reproduction_recipe_mainagent_v1", "report_finding fills a structured reproduction")
+	// Reliability prompts: state-aware continuation of interrupted intents and a
+	// hard floor against an idle frontier.
+	s.reseedAgentPrompt("planner", "prompt_antistall_planner_v1", "anti-stall floor plus state-aware exhausted/blocked continuation")
 	s.migrateSeedTextToEnglish()
 	s.bumpWorkerRunSecondsTo1200() // worker per-round wall-clock 600→1200s (default value only when not user-customized; ref AntiFox 0.3.3)
 	// Note: pentest's default tool bindings need no migration — BuiltinToolSeeds

@@ -126,7 +126,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		ToolOutputDir: filepath.Join(sessionWorkDir, "cmd-output"),
 		// Hitting the step budget → the SDK runs wrap-up: output a one-line summary.
 		// Prompt and wrap-up rounds are editable per agent key in the admin UI
-		// (custom agents get their own; empty/0 falls back to the common default: 5 rounds).
+		// (custom agents get their own; empty/0 falls back to the common default: 10 rounds).
 		Settlement: wrapupSettlement(agentKey, nil),
 	}
 	if c.guard != nil {

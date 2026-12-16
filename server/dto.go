@@ -34,10 +34,10 @@ type TaskDTO struct {
 	Name           string        `json:"name"` // short task name/goal; empty = falls back to #id·description
 	Description    string        `json:"description"`
 	Goal           string        `json:"goal"`
-	Status         string        `json:"status"` // created | running | paused | done | failed
+	Status         string        `json:"status"` // created | running | paused | interrupted | awaiting_acknowledgement | done | failed | timeout
 	CreatedAt      string        `json:"created_at"`
 	CreatedUnix    int64         `json:"created_unix"`       // created_at as unix seconds (for run-duration calc)
-	CompletedAt    string        `json:"completed_at"`       // RFC3339 finish time (done/failed); "" if unfinished
+	CompletedAt    string        `json:"completed_at"`       // RFC3339 finish time (terminal); "" if unfinished
 	CompletedUnix  int64         `json:"completed_unix"`     // completed_at as unix seconds (0 if unfinished)
 	LastActivity   int64         `json:"last_activity_unix"` // unix seconds of the last activity (0 if none)
 	Paused         bool          `json:"paused"`
@@ -47,6 +47,10 @@ type TaskDTO struct {
 	LLMProfileID   *int64        `json:"llm_profile_id,omitempty"` // LLM profile used for this task; nil = default
 	TimeoutSeconds int           `json:"timeout_seconds"`          // task-level timeout (seconds); 0 = unlimited. Used to backfill the edit form.
 	Egress         string        `json:"egress,omitempty"`         // egress proxy: '' = follow global | 'direct' = direct | 'proxy' = global proxy
+	// Truthful persisted lifecycle fields (additive).
+	StartedAt       string `json:"started_at,omitempty"`
+	HeartbeatAt     string `json:"heartbeat_at,omitempty"`
+	LifecycleReason string `json:"lifecycle_reason,omitempty"`
 }
 
 // TokenTotalDTO is a whole-task (all agents) token aggregate.
@@ -67,22 +71,49 @@ func tokenTotalDTO(u db.TokenUsage) TokenTotalDTO {
 }
 
 func taskDTO(t *Task, status string) TaskDTO {
-	return TaskDTO{
-		ID:             t.ID,
-		ExplorationID:  t.ExpID,
-		Name:           t.Name,
-		Description:    t.Description,
-		Goal:           t.Goal,
-		Status:         status,
-		CreatedAt:      rfc3339(time.Unix(t.CreatedAt, 0)),
-		CreatedUnix:    t.CreatedAt,
-		CompletedAt:    completedRFC(t.CompletedAt),
-		CompletedUnix:  t.CompletedAt,
-		Paused:         t.Paused,
-		LLMProfileID:   t.LLMProfileID,
-		TimeoutSeconds: t.TimeoutSeconds,
-		Egress:         t.Egress,
+	dto := TaskDTO{
+		ID:              t.ID,
+		ExplorationID:   t.ExpID,
+		Name:            t.Name,
+		Description:     t.Description,
+		Goal:            t.Goal,
+		Status:          status,
+		CreatedAt:       rfc3339(time.Unix(t.CreatedAt, 0)),
+		CreatedUnix:     t.CreatedAt,
+		CompletedAt:     completedRFC(t.CompletedAt),
+		CompletedUnix:   t.CompletedAt,
+		Paused:          t.isPaused(),
+		LLMProfileID:    t.LLMProfileID,
+		TimeoutSeconds:  t.TimeoutSeconds,
+		Egress:          t.Egress,
+		LifecycleReason: t.LifecycleReason,
 	}
+	if t.StartedAt != nil {
+		dto.StartedAt = rfc3339(*t.StartedAt)
+	}
+	if t.HeartbeatAt != nil {
+		dto.HeartbeatAt = rfc3339(*t.HeartbeatAt)
+	}
+	return dto
+}
+
+// applyPersistedTask overlays the authoritative persisted task row onto a DTO
+// so lifecycle_reason/heartbeat_at reflect PostgreSQL even if the in-memory
+// handle has not been refreshed.
+func (d *TaskDTO) applyPersistedTask(pt *db.Task) {
+	if d == nil || pt == nil {
+		return
+	}
+	d.LifecycleReason = pt.LifecycleReason
+	d.StartedAt = ""
+	if pt.StartedAt != nil {
+		d.StartedAt = rfc3339(*pt.StartedAt)
+	}
+	d.HeartbeatAt = ""
+	if pt.HeartbeatAt != nil {
+		d.HeartbeatAt = rfc3339(*pt.HeartbeatAt)
+	}
+	d.Paused = pt.Paused
 }
 
 // completedRFC renders a unix completion time as RFC3339, or "" when unset (0).
@@ -128,24 +159,26 @@ func trafficDTOs(ex []traffic.ExchangeMeta) []TrafficExchangeDTO {
 // ---- TaskNode (frontend "TaskNode") — frontier, intents, exploration graph nodes ----
 
 type TaskNodeDTO struct {
-	ID       string `json:"id"`
-	Type     string `json:"type"` // db Node.Kind
-	Payload  string `json:"payload,omitempty"`
-	Priority int    `json:"priority"`
-	State    string `json:"state"`
-	Origin   string `json:"origin"`
-	TS       string `json:"ts"`
+	ID           string `json:"id"`
+	Type         string `json:"type"` // db Node.Kind
+	Payload      string `json:"payload,omitempty"`
+	Priority     int    `json:"priority"`
+	State        string `json:"state"`
+	Origin       string `json:"origin"`
+	DeleteReason string `json:"delete_reason,omitempty"`
+	TS           string `json:"ts"`
 }
 
 func taskNodeDTO(n *db.Node) TaskNodeDTO {
 	return TaskNodeDTO{
-		ID:       i64s(n.ID),
-		Type:     n.Kind,
-		Payload:  rawString(n.Payload),
-		Priority: n.Priority,
-		State:    n.State,
-		Origin:   n.Origin,
-		TS:       rfc3339(n.CreatedAt),
+		ID:           i64s(n.ID),
+		Type:         n.Kind,
+		Payload:      rawString(n.Payload),
+		Priority:     n.Priority,
+		State:        n.State,
+		Origin:       n.Origin,
+		DeleteReason: n.DeleteReason,
+		TS:           rfc3339(n.CreatedAt),
 	}
 }
 

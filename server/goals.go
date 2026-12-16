@@ -45,16 +45,23 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 		}
 	}
 	origin, _ := t.Store.OriginFactID()
+	createdTexts := make([]string, 0, len(specs))
 	for _, g := range specs {
 		payload := map[string]any{"text": g.Text}
 		if g.VulnClass != "" {
 			payload["vulnclass"] = g.VulnClass
 		}
 		id, _ := t.Store.AddNode(db.KindGoal, payload, 0, "open", "system", nil)
+		if id > 0 {
+			createdTexts = append(createdTexts, g.Text)
+		}
 		if origin > 0 && id > 0 {
 			_ = t.Store.Link(origin, db.RelSpawns, id) // goals descend from the task root (origin fact)
 		}
 	}
+	// One durable batch produces one rich planner delta. The subsequent Run kick
+	// remains responsible for starting the loop, so no additional generic notify here.
+	t.NotifyGoal(createdTexts)
 	return specs
 }
 
