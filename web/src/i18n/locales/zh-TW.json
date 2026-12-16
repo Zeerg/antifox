@@ -1306,6 +1306,7 @@
         "agentFiles": "資料目錄中的 Agent 會話轉錄、工作 agent 長期記憶及其他 Agent 工作檔案",
         "llmUsage": "LLM 用量與原始擷取",
         "policyDecisions": "執行期政策決策記錄",
+        "notificationEvents": "通知事件與投遞記錄",
         "labRuns": "安全實驗室驗證記錄",
         "securityEvents": "安全行為遙測"
       },

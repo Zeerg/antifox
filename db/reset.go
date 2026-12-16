@@ -45,6 +45,7 @@ var engagementTruncate = []string{
 	// foreign keys, so they must be listed explicitly; otherwise old rows
 	// survive a reset and are misattributed when task/finding IDs restart.
 	"llm_usage", "llm_records", "security_events", "sec_policy_decisions",
+	"notification_deliveries", "notification_event_channels", "notification_events",
 	"sec_lab_results", "sec_regression_gates", "sec_lab_runs",
 }
 
@@ -60,7 +61,7 @@ func (d *DB) EngagementCounts() (map[string]int, error) {
 	for _, t := range []string{
 		"tasks", "findings", "assets", "companies", "conversations", "reports",
 		"llm_usage", "llm_records", "security_events", "sec_policy_decisions",
-		"sec_lab_runs",
+		"notification_events", "notification_deliveries", "sec_lab_runs",
 	} {
 		var n int
 		if err := d.QueryRow(`SELECT count(*) FROM ` + t).Scan(&n); err != nil {
@@ -139,6 +140,15 @@ func (d *DB) WipeEngagementData() error {
 			`DELETE FROM `+t,
 			fmt.Sprintf(`SELECT setval(pg_get_serial_sequence('%s','id'), 1, false)`, t))
 	}
+	// Retained notification channels are platform configuration, but their
+	// task/asset filters point into the engagement namespace. ID sequences are
+	// restarted below, so clear and disable those scoped filters rather than
+	// letting an old channel match a new task/asset with the same numeric id.
+	stmts = append(stmts, `UPDATE notification_channels SET enabled=false,
+		filter = jsonb_set(jsonb_set(COALESCE(filter,'{}'::jsonb), '{task_ids}', '[]'::jsonb, true),
+			'{asset_ids}', '[]'::jsonb, true)
+		WHERE (jsonb_typeof(filter->'task_ids')='array' AND jsonb_array_length(filter->'task_ids')>0)
+		   OR (jsonb_typeof(filter->'asset_ids')='array' AND jsonb_array_length(filter->'asset_ids')>0)`)
 	// Interval triggers would otherwise keep their old cadence; the scheduler's
 	// id watermarks live in scheduler_state, truncated above.
 	stmts = append(stmts, `UPDATE agent_triggers SET last_fire=NULL`)

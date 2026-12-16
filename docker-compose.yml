@@ -40,6 +40,12 @@ services:
       # Bind the data dir (jwt.key, SQLite, ...) to ./data in the project root:
       # easy to inspect/backup on the host and survives container rebuilds.
       - ./data:/app/data
+      # Notification encryption keys live outside the data dir, so a data reset
+      # or data-dir restore leaves them alone and the agent working directory
+      # does not contain them. Agent shells run as the same user and can still
+      # reach this directory; it is not a privilege boundary. Back it up with
+      # the database.
+      - ./antifox-secrets:/app/antifox-secrets
       # Mount the project-root skills dir over the image's /app/skills so skill
       # edits take effect without rebuilding the image.
       - ./skills:/app/skills

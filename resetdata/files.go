@@ -29,11 +29,17 @@ var partialEntries = map[string]func(name string) bool{
 }
 
 // WipeDataDir removes engagement files from dataDir and keeps configuration.
-// skillDir is kept too when it lies inside dataDir. It keeps going after a
-// failed removal and returns every error, so the caller can skip the DB wipe.
-func WipeDataDir(dataDir, skillDir string) error {
+// skillDir is kept too when it lies inside dataDir. preserveFiles names exact
+// platform-owned files (such as an explicitly configured keyring) that must
+// survive even when they live under an otherwise wiped directory. It keeps
+// going after a failed removal and returns every error, so the caller can skip
+// the DB wipe.
+func WipeDataDir(dataDir, skillDir string, preserveFiles ...string) error {
 	if err := checkOwnedDataDir(dataDir); err != nil {
 		return err
+	}
+	if abs, err := filepath.Abs(dataDir); err == nil {
+		dataDir = abs
 	}
 	keep := map[string]bool{}
 	for k := range keptEntries {
@@ -41,6 +47,13 @@ func WipeDataDir(dataDir, skillDir string) error {
 	}
 	if top := topEntryWithin(dataDir, skillDir); top != "" {
 		keep[top] = true
+	}
+	preserve := map[string]bool{}
+	for _, file := range preserveFiles {
+		abs, err := filepath.Abs(file)
+		if err == nil {
+			preserve[filepath.Clean(abs)] = true
+		}
 	}
 	entries, err := os.ReadDir(dataDir)
 	if err != nil {
@@ -53,7 +66,11 @@ func WipeDataDir(dataDir, skillDir string) error {
 		switch keepChild, partial := partialEntries[name]; {
 		case keep[name]:
 		case partial && e.IsDir():
-			errs = append(errs, removeChildren(path, keepChild))
+			errs = append(errs, removeChildren(path, keepChild, preserve))
+		case preserve[path]:
+			// Exact platform-owned file outside a kept directory.
+		case e.IsDir() && hasPreservedDescendant(path, preserve):
+			errs = append(errs, removeChildren(path, nil, preserve))
 		default:
 			errs = append(errs, os.RemoveAll(path))
 		}
@@ -61,17 +78,35 @@ func WipeDataDir(dataDir, skillDir string) error {
 	return errors.Join(errs...)
 }
 
-func removeChildren(dir string, keep func(string) bool) error {
+func hasPreservedDescendant(dir string, preserve map[string]bool) bool {
+	prefix := filepath.Clean(dir) + string(filepath.Separator)
+	for path := range preserve {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func removeChildren(dir string, keep func(string) bool, preserve map[string]bool) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
 	var errs []error
 	for _, e := range entries {
+		path := filepath.Join(dir, e.Name())
 		if keep != nil && keep(e.Name()) {
 			continue
 		}
-		errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
+		if preserve[path] {
+			continue
+		}
+		if e.IsDir() && hasPreservedDescendant(path, preserve) {
+			errs = append(errs, removeChildren(path, nil, preserve))
+			continue
+		}
+		errs = append(errs, os.RemoveAll(path))
 	}
 	return errors.Join(errs...)
 }

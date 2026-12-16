@@ -67,6 +67,8 @@ docker compose up -d          # pulls the image + PostgreSQL and starts
 
 Open **http://localhost:8787** — on first run, go to `/setup` to set the admin password.
 
+> **Persistence:** back up both `./data` and `./antifox-secrets`. The latter holds the notification encryption keyring; losing it makes saved notification credentials undecryptable. The Docker image declares both volumes and `docker compose` mounts both. The keyring is kept outside the data directory so a data reset or data-dir restore does not touch it and the agent working directory does not contain it. Agent shells run as the same user as AntiFox and can still reach it, so this separation is not a privilege boundary.
+
 ### Option 2: Prebuilt binary
 
 Download the zip for your platform from [Releases](https://github.com/Zeerg/antifox/releases/latest) (Linux amd64/arm64 · macOS amd64/arm64 · Windows amd64), then:

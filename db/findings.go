@@ -1,9 +1,13 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"time"
+
+	"antifox/notify"
 )
 
 // DBFinding is a row in the standalone findings table (persists across task deletion).
@@ -38,13 +42,32 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, severity, summary, evid
 	if nodeID > 0 {
 		nid = &nodeID
 	}
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin finding insert: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
 	var id int64
-	err := d.QueryRow(
+	if err := tx.QueryRowContext(ctx,
 		`INSERT INTO findings (task_id, node_id, vulnclass, severity, summary, evidence, worker, asset_ids)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
 		tid, nid, vulnclass, severity, summary, evidence, worker, string(aidsJSON),
-	).Scan(&id)
-	return id, err
+	).Scan(&id); err != nil {
+		return 0, err
+	}
+	findingKey := nodeID
+	if findingKey <= 0 {
+		findingKey = id
+	}
+	RecordNotificationEventTx(ctx, tx, notify.EventFindingCreated, findingKey, notify.Snapshot{
+		Kind: notify.EventFindingCreated, FindingID: findingKey, TaskID: taskID,
+		VulnClass: vulnclass, Name: vulnclass, Severity: severity, Summary: summary, AssetIDs: assetIDs,
+	})
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit finding insert: %w", err)
+	}
+	return id, nil
 }
 
 // SetFindingReproduction stores the agent-captured structured reproduction recipe for

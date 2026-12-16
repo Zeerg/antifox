@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"antifox/notify"
 )
 
 type FindingEnrichment struct {
@@ -153,6 +155,19 @@ func (d *DB) UpdateFindingEnrichmentFields(nodeID int64, name, target, severity,
 	}
 	defer tx.Rollback() //nolint:errcheck
 
+	oldStatus, oldName := "open", ""
+	if err := tx.QueryRowContext(ctx, `SELECT status,name FROM finding_enrichment WHERE node_id=$1 FOR UPDATE`, nodeID).Scan(&oldStatus, &oldName); err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	var taskID int64
+	var vulnclass, findingSeverity, summary string
+	var assetRaw []byte
+	findingErr := tx.QueryRowContext(ctx, `SELECT COALESCE(task_id,0),vulnclass,severity,summary,asset_ids FROM findings WHERE node_id=$1 ORDER BY id DESC LIMIT 1 FOR UPDATE`, nodeID).
+		Scan(&taskID, &vulnclass, &findingSeverity, &summary, &assetRaw)
+	if findingErr != nil && findingErr != sql.ErrNoRows {
+		return findingErr
+	}
+
 	_, err = tx.ExecContext(ctx, `INSERT INTO finding_enrichment (node_id, name, target, severity, status, source, updated_at)
 		VALUES ($1,$2,$3,$4,COALESCE(NULLIF($5,''),'open'),'manual', now())
 		ON CONFLICT (node_id) DO UPDATE SET
@@ -169,6 +184,26 @@ func (d *DB) UpdateFindingEnrichmentFields(nodeID int64, name, target, severity,
 	// narrative fresh without allowing AI enrichment to do the same.
 	if _, err := tx.ExecContext(ctx, `UPDATE findings SET enrichment_evidence_version=evidence_version WHERE node_id=$1`, nodeID); err != nil {
 		return fmt.Errorf("mark manual enrichment evidence version: %w", err)
+	}
+	if status != "" && status != oldStatus && findingErr == nil {
+		var assetIDs []int64
+		_ = json.Unmarshal(assetRaw, &assetIDs)
+		displayName := oldName
+		if name != "" {
+			displayName = name
+		}
+		if displayName == "" {
+			displayName = vulnclass
+		}
+		effectiveSeverity := findingSeverity
+		if severity != "" {
+			effectiveSeverity = severity
+		}
+		RecordNotificationEventTx(ctx, tx, notify.EventFindingStatusChanged, nodeID, notify.Snapshot{
+			Kind: notify.EventFindingStatusChanged, FindingID: nodeID, TaskID: taskID,
+			VulnClass: vulnclass, Name: displayName, Severity: effectiveSeverity, Summary: summary,
+			AssetIDs: assetIDs, FromStatus: oldStatus, ToStatus: status,
+		})
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit finding enrichment update: %w", err)

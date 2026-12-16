@@ -57,8 +57,9 @@ WORKDIR /app
 COPY dist/${TARGETARCH}/antifox /app/antifox
 RUN chmod +x /app/antifox
 COPY skills/ /app/skills/
-# data/ (SQLite + jwt.key) is the persistence point
-VOLUME ["/app/data"]
+# data/ holds the database-adjacent state; notification encryption keys live in
+# a separate volume so a data-dir reset cannot destroy them.
+VOLUME ["/app/data", "/app/antifox-secrets"]
 EXPOSE 8787
 ENTRYPOINT ["/app/antifox"]
 CMD ["-addr", ":8787", "-proxy", "127.0.0.1:8788"]

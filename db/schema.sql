@@ -977,6 +977,75 @@ CREATE TABLE IF NOT EXISTS finding_traffic (
 );
 CREATE INDEX IF NOT EXISTS idx_finding_traffic_node ON finding_traffic(node_id);
 
+-- Notification outbox. Channel credentials are sealed by the application with a
+-- versioned AES-256-GCM keyring stored outside PostgreSQL. Legacy plaintext is
+-- readable and is resealed on startup or the next save.
+CREATE TABLE IF NOT EXISTS notification_channels (
+    id           BIGSERIAL PRIMARY KEY,
+    name         TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    enabled      BOOLEAN NOT NULL DEFAULT true,
+    config       JSONB NOT NULL DEFAULT '{}',
+    mode         TEXT NOT NULL DEFAULT 'realtime',
+    filter       JSONB NOT NULL DEFAULT '{}',
+    rate_per_min INTEGER NOT NULL DEFAULT 20,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+DROP TRIGGER IF EXISTS trg_notification_channels_upd ON notification_channels;
+CREATE TRIGGER trg_notification_channels_upd BEFORE UPDATE ON notification_channels
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- Immutable event snapshots are inserted in the finding transaction through a
+-- savepoint. A notification-schema failure cannot abort the finding write.
+CREATE TABLE IF NOT EXISTS notification_events (
+    id         BIGSERIAL PRIMARY KEY,
+    kind       TEXT NOT NULL,
+    finding_id BIGINT NOT NULL,
+    snapshot   JSONB NOT NULL,
+    fanned_out BOOLEAN NOT NULL DEFAULT false,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_notification_events_pending
+    ON notification_events(id) WHERE NOT fanned_out;
+CREATE INDEX IF NOT EXISTS idx_notification_events_finding
+    ON notification_events(finding_id, id DESC);
+
+-- One durable delivery per event and channel. next_attempt_at also serves as
+-- the lease expiry for claimed sending rows, allowing crash recovery.
+CREATE TABLE IF NOT EXISTS notification_deliveries (
+    id          BIGSERIAL PRIMARY KEY,
+    event_id    BIGINT NOT NULL REFERENCES notification_events(id) ON DELETE CASCADE,
+    channel_id  BIGINT NOT NULL REFERENCES notification_channels(id) ON DELETE CASCADE,
+    state       TEXT NOT NULL DEFAULT 'pending',
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_error  TEXT NOT NULL DEFAULT '',
+    batch_id    BIGINT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    sent_at     TIMESTAMPTZ,
+    UNIQUE(event_id, channel_id)
+);
+
+CREATE TABLE IF NOT EXISTS notification_event_channels (
+    event_id      BIGINT NOT NULL REFERENCES notification_events(id) ON DELETE CASCADE,
+    channel_id    BIGINT NOT NULL REFERENCES notification_channels(id) ON DELETE CASCADE,
+    filter_digest TEXT NOT NULL,
+    matched       BOOLEAN NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (event_id, channel_id)
+);
+CREATE INDEX IF NOT EXISTS idx_notification_event_channels_channel ON notification_event_channels(channel_id);
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_due
+    ON notification_deliveries(next_attempt_at) WHERE state IN ('pending','sending');
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_history
+    ON notification_deliveries(id DESC);
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_batch
+    ON notification_deliveries(batch_id) WHERE batch_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel
+    ON notification_deliveries(channel_id, id DESC);
+
 -- §Q report management: org-level report settings (singleton) + generated-report list.
 CREATE TABLE IF NOT EXISTS report_settings (
     id              INT PRIMARY KEY DEFAULT 1,

@@ -36,6 +36,9 @@ func TestWipeDataDirKeepsConfigAndRemovesEngagementFiles(t *testing.T) {
 		"report_assets/logo-abc.png",
 	}
 	removed := []string{
+		"secrets/notification-keys.json",
+		"secrets/agent-payload",
+		"secrets/nested/agent-note.txt",
 		"traffic/_index/index.sqlite",
 		"traffic/_blobs/sha256/aa/bb",
 		"traffic/example.com/GET/1/request.http",
@@ -70,6 +73,29 @@ func TestWipeDataDirKeepsConfigAndRemovesEngagementFiles(t *testing.T) {
 	for _, d := range []string{"traffic", "report_assets", "fs-sandbox"} {
 		if !exists(filepath.Join(dir, d)) {
 			t.Errorf("dir %s should be emptied, not removed", d)
+		}
+	}
+}
+
+func TestWipeDataDirPreservesOnlyPlatformSecretFiles(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir,
+		"jwt.key",
+		"secrets/notification-keys.json",
+		"secrets/agent-payload",
+		"custom-keys/keyring.json",
+		"custom-keys/agent-note",
+	)
+	preserve := filepath.Join(dir, "custom-keys", "keyring.json")
+	if err := WipeDataDir(dir, filepath.Join(dir, "skills"), preserve); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(preserve) {
+		t.Error("configured keyring was removed")
+	}
+	for _, path := range []string{"secrets/notification-keys.json", "secrets/agent-payload", "custom-keys/agent-note"} {
+		if exists(filepath.Join(dir, path)) {
+			t.Errorf("agent-writable secret %s survived", path)
 		}
 	}
 }

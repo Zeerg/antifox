@@ -223,8 +223,18 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	resetdata.ApplyPending(pg, dir, skillDir)
+	keyringPath := notificationKeyringPath(dir)
+	resetdata.ApplyPending(pg, dir, skillDir, keyringPath)
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg), taint: policy.NewTaint(0, 0)}
+	keys, err := openNotificationKeyring(keyringPath, pg.HasSealedNotificationChannels)
+	if err != nil {
+		pg.Close()
+		return nil, err
+	}
+	pg.SetNotificationKeyring(keys)
+	if err := pg.ResealNotificationChannels(context.Background()); err != nil {
+		log.Printf("[notify] credential reseal deferred: %v", err)
+	}
 	m.audit = audit.NewRecorder(pg, 1024)
 	llmrec.SetDefaultAuditor(m.audit)
 	m.risk = guard.NewRiskEvaluator(pg).WithTaint(m.taint).WithAudit(m.audit)
