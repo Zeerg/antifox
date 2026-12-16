@@ -160,12 +160,13 @@ var builtinAgents = []builtinAgent{
 }
 
 // npm packages the built-in stdio MCP servers run through npx, pinned to exact
-// versions. browserMCPPackage must match the @playwright/mcp version the
-// Dockerfile installs globally, so npx runs that copy instead of downloading.
-// server-filesystem 2.x declares Node.js >= 24; the image ships Node.js 20.
+// versions. Each must match docker/npm-tools/package.json: the image installs
+// that lockfile as npm's global tree, so npx runs the baked copy instead of
+// downloading it (mcp_pins_test.go checks this). server-filesystem 2.x needs
+// Node.js >= 24.
 const (
 	browserMCPPackage    = "@playwright/mcp@0.0.86"
-	filesystemMCPPackage = "@modelcontextprotocol/server-filesystem@1.0.0"
+	filesystemMCPPackage = "@modelcontextprotocol/server-filesystem@2.4.2"
 	githubMCPPackage     = "@modelcontextprotocol/server-github@2025.4.8"
 )
 

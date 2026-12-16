@@ -1,0 +1,10 @@
+{
+  "name": "antifox-runtime-npm-tools",
+  "private": true,
+  "description": "Node tools baked into the runtime image. Installed with npm ci from the lockfile.",
+  "dependencies": {
+    "@modelcontextprotocol/server-filesystem": "2.4.2",
+    "@playwright/cli": "0.1.25",
+    "@playwright/mcp": "0.0.86"
+  }
+}

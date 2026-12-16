@@ -1,0 +1,19 @@
+# Optional hardening overlay. Use it explicitly:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.hardened.yml up -d
+#
+# The application writes persistent state under /app/data and scratch files under
+# /tmp. Other paths are read-only. The engagement output mount remains writable.
+services:
+  antifox:
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      # Skills are runtime content, not a writable host-project mount.
+      - ./skills:/app/skills:ro
+    # Never mount /var/run/docker.sock: doing so would allow container escape.
