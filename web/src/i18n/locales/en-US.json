@@ -1307,6 +1307,7 @@
         "llmUsage": "LLM usage and wire captures",
         "policyDecisions": "Runtime policy decision telemetry",
         "notificationEvents": "Notification events and delivery history",
+        "mcpStats": "MCP and skill usage counters",
         "labRuns": "Security lab validation runs",
         "securityEvents": "Security behavior telemetry"
       },

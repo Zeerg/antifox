@@ -37,6 +37,9 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 		} else if tg, ok := p["target_id"]; ok && tg != nil && tg != "" {
 			m["asset_ids"] = []any{tg}
 		}
+		if skills := normalizeSkillNames(jsonStringSlice(p["skills"])); len(skills) > 0 {
+			m["skills"] = skills // planner recommendations (hints; the worker still selects)
+		}
 		if ps := parentsOf[n.ID]; len(ps) > 0 {
 			m["parents"] = ps // upstream: which nodes this intent derives from (multiple facts can jointly produce one intent)
 		}
@@ -44,6 +47,45 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 			m["yields"] = ys // downstream: which facts/findings this intent produced
 		}
 		out = append(out, m)
+	}
+	return out
+}
+
+// jsonStringSlice converts a decoded JSON array (or a single string) to a
+// string slice. It is deliberately permissive because intent payloads are
+// model-authored JSON.
+func jsonStringSlice(v any) []string {
+	switch x := v.(type) {
+	case string:
+		return []string{x}
+	case []string:
+		return x
+	case []any:
+		out := make([]string, 0, len(x))
+		for _, item := range x {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// normalizeSkillNames trims, drops empties, and dedupes while preserving order.
+// Used for planner recommendations read from add_intent input or intent payloads.
+func normalizeSkillNames(lists ...[]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, list := range lists {
+		for _, name := range list {
+			name = strings.TrimSpace(name)
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			out = append(out, name)
+		}
 	}
 	return out
 }
@@ -483,11 +525,35 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 // --- planner write tools ---
 
 // intentItem is one exploration direction for add_intent batch/single mode.
+// Skills carries optional planner recommendations (exact skill names). They are
+// stored as hints in the intent payload; the worker still loads and selects
+// skills itself.
 type intentItem struct {
-	Summary   string            `json:"summary"`
-	AssetIDs  []json.RawMessage `json:"asset_ids"`
-	ParentIDs []json.RawMessage `json:"parent_ids"`
-	Priority  int               `json:"priority"`
+	Summary           string            `json:"summary"`
+	AssetIDs          []json.RawMessage `json:"asset_ids"`
+	ParentIDs         []json.RawMessage `json:"parent_ids"`
+	Skills            []string          `json:"skills"`
+	RecommendedSkills []string          `json:"recommended_skills"` // accepted alias
+	Priority          int               `json:"priority"`
+}
+
+// skillNames returns the normalized recommendation list from either accepted
+// input spelling.
+func (it intentItem) skillNames() []string {
+	return normalizeSkillNames(it.Skills, it.RecommendedSkills)
+}
+
+// intentPayload builds the stored intent payload, keeping planner skill
+// recommendations as metadata only — no skill instructions are copied into it.
+func intentPayload(it intentItem, anchors []int64) map[string]any {
+	payload := map[string]any{"summary": it.Summary}
+	if len(anchors) > 0 {
+		payload["asset_ids"] = anchors
+	}
+	if skills := it.skillNames(); len(skills) > 0 {
+		payload["skills"] = skills
+	}
+	return payload
 }
 
 // addOneIntent creates one intent node, links upstream lineage, returns the id.
@@ -541,10 +607,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 			return 0, fmt.Errorf("intent rejected by authorized asset scope: %s", strings.Join(reasons, "; "))
 		}
 	}
-	payload := map[string]any{"summary": it.Summary}
-	if len(anchors) > 0 {
-		payload["asset_ids"] = anchors
-	}
+	payload := intentPayload(it, anchors)
 	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
 	if err != nil {
 		return 0, err
@@ -569,10 +632,11 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 	return writeTool("add_intent", "Generate [exploration directions] into the frontier, linked into the exploration chain. An intent is an open exploration direction, not a fixed type — describe freely in one summary sentence what to explore/verify/exploit.\n"+
 		"*Prefer batch: put all new directions filtered in a round into the intents array in one call (saves round-trips vs one call each). Returns an ids array, same length and order as intents (failed items get id=0, see errors). For a single intent, omit intents and use the top-level summary.",
 		obj(map[string]any{
-			"intents":    map[string]any{"type": "array", "description": "[Prefer this] array of exploration directions to add, processed in order. Each element has the same fields as the top-level fields below (summary/asset_ids/parent_ids/priority). Returns an ids array equal in length and order.", "items": map[string]any{"type": "object"}},
+			"intents":    map[string]any{"type": "array", "description": "[Prefer this] array of exploration directions to add, processed in order. Each element has the same fields as the top-level fields below (summary/asset_ids/parent_ids/skills/priority). Returns an ids array equal in length and order.", "items": map[string]any{"type": "object"}},
 			"summary":    str("[single] one sentence describing this exploration direction: what to do + why. A clear direction suffices; does not depend on asset ids."),
 			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "the [target asset ids] this direction tests/attacks (**pass whenever possible**, 0/1/many; asset ids from list_assets, not exploration node ids): which assets this direction targets (sites/endpoints/params/hosts). Whenever the direction revolves around concrete assets you MUST pass them — it is the structured marker of 'which targets this exploration hits', used for coverage dedup and linking the intent into the asset chain. Leave empty only for pure global recon with genuinely no concrete target asset."},
 			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "upstream anchor ids (optional, 0/1/many): which existing [confirmed facts (fact)/findings (finding)] this direction was synthesized from. **Only existing fact/finding node ids allowed — not intents/goals/hints**: intents must anchor on confirmed knowledge — discovery-driven, not invented planning. Pass multiple ids when several facts jointly produce an intent; leave empty for a top-level brand-new recon direction (auto-linked to the task's origin fact)."},
+			"skills":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional exact skill names from the Skill tool's available-skills listing that would help this intent's worker. These are recommendations only: the worker invokes relevant skills itself and remains responsible for selecting every applicable skill, even when this is omitted."},
 			"priority":   intp("priority 0-10, default 5"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {

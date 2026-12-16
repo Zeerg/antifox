@@ -19,16 +19,18 @@ func (d *DB) RecordMCPInvocation(serverName, toolName, agentKey string) {
 
 // MCPStat is the aggregated per-server invocation summary.
 type MCPStat struct {
-	ServerName string            `json:"server_name"`
-	Calls      int64             `json:"calls"`
-	LastAt     *time.Time        `json:"last_at,omitempty"`
-	ByTool     map[string]int64  `json:"by_tool"`  // tool_name → calls
-	ByAgent    map[string]int64  `json:"by_agent"` // agent_key → calls
+	ServerName string           `json:"server_name"`
+	Calls      int64            `json:"calls"`
+	LastAt     *time.Time       `json:"last_at,omitempty"`
+	ByTool     map[string]int64 `json:"by_tool"`  // tool_name → calls
+	ByAgent    map[string]int64 `json:"by_agent"` // agent_key → calls
 }
 
 // MCPStats returns per-server aggregated stats, newest-activity first.
 func (d *DB) MCPStats() ([]*MCPStat, error) {
-	rows, err := d.Query(`SELECT server_name, tool_name, agent_key, calls, last_at FROM mcp_stats ORDER BY last_at DESC`)
+	rows, err := d.Query(`SELECT m.server_name, m.tool_name, m.agent_key, m.calls, m.last_at
+		FROM mcp_stats m JOIN mcp_servers s ON s.name=m.server_name
+		ORDER BY m.last_at DESC LIMIT 10000`)
 	if err != nil {
 		return nil, err
 	}

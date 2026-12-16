@@ -16,6 +16,8 @@ export interface ResetDataStatus {
     sec_policy_decisions?: number;
     notification_events?: number;
     notification_deliveries?: number;
+    mcp_stats?: number;
+    skill_stats?: number;
     sec_lab_runs?: number;
   };
   pending: boolean;

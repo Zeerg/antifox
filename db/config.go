@@ -598,14 +598,30 @@ func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
 	// new value passed → use it; connection fields (transport/command/args/url)
 	// unchanged → keep the old values; connection fields changed but no new values
 	// passed → clear them (prevents leaking old credentials to a changed target).
-	_, err := d.Exec(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var oldName string
+	if err := tx.QueryRow(`SELECT name FROM mcp_servers WHERE id=$1 FOR UPDATE`, m.ID).Scan(&oldName); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,
 		env=CASE WHEN $5 <> '' AND $5 <> 'null' THEN $5::jsonb
 			WHEN transport=$2 AND COALESCE(command,'')=$3 AND args=$4::jsonb AND COALESCE(url,'')=$7 THEN env ELSE '{}'::jsonb END,
 		headers=CASE WHEN $6 <> '' AND $6 <> 'null' THEN $6::jsonb
 			WHEN transport=$2 AND COALESCE(command,'')=$3 AND args=$4::jsonb AND COALESCE(url,'')=$7 THEN headers ELSE '{}'::jsonb END,
 		url=NULLIF($7,''),description=$8,timeout_seconds=$9,enabled=$10 WHERE id=$11`,
-		m.Name, m.Transport, m.Command, args, env, hdrs, m.URL, m.Description, m.TimeoutSeconds, m.Enabled, m.ID)
-	return m.ID, err
+		m.Name, m.Transport, m.Command, args, env, hdrs, m.URL, m.Description, m.TimeoutSeconds, m.Enabled, m.ID); err != nil {
+		return 0, err
+	}
+	if oldName != m.Name {
+		if _, err := tx.Exec(`UPDATE mcp_stats SET server_name=$1 WHERE server_name=$2`, m.Name, oldName); err != nil {
+			return 0, err
+		}
+	}
+	return m.ID, tx.Commit()
 }
 
 // SaveMCPHealth updates the health status fields for a single MCP server.
@@ -619,10 +635,17 @@ func (d *DB) DeleteMCP(id int64) error {
 		return err
 	}
 	defer tx.Rollback()
+	var name string
+	if err := tx.QueryRow(`SELECT name FROM mcp_servers WHERE id=$1 FOR UPDATE`, id).Scan(&name); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM agent_visibility WHERE resource_kind='mcp' AND resource_id=$1`, id); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM mcp_servers WHERE id=$1`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM mcp_stats WHERE server_name=$1`, name); err != nil {
 		return err
 	}
 	return tx.Commit()

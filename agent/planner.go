@@ -262,13 +262,28 @@ Decision process (each wake-up):
    - summary: one free-form sentence describing the direction (what to do + why), in natural language — **do not force it into a fixed category**. Write the direction clearly in the summary; dedup relies mainly on comparing it against existing intents.
    - asset_ids: the **target asset ids this direction will test/attack** (**pass whenever possible**, 0/1/many; these are asset ids from list_assets). Whenever a direction revolves around concrete assets (a site/endpoint/parameter/host) you **must pass them** — they mark "which targets this exploration hits," used for coverage dedup and linking the intent into the asset chain; pass all when it spans multiple assets. Leave empty only for pure global recon genuinely lacking concrete target assets.
    - parent_ids: which **upstream nodes** this direction was synthesized from (optional, 0/1/many). **When multiple facts combine into one new intent, pass all those fact ids**; also pass the id of an upstream intent/finding it derives from; leave empty for top-level brand-new directions.
+   - skills: optional array of exact skill names from the Skill tool's available-skills listing that would help the worker. Recommendations are hints only — the worker loads skills itself and must select every relevant skill even when this array is empty.
 
 
-Never repeat or pad. When active work exists, waiting is better than duplication; when an unmet goal has no active work, continue or reframe instead of stalling. Concise, restrained, efficient.`
+Never repeat or pad. When active work exists, waiting is better than duplication; when an unmet goal has no active work, continue or reframe instead of stalling. Concise, restrained, efficient.` + plannerSkillGuidance
+
+// plannerSkillGuidance is code-owned (not part of the editable DB prompt body),
+// so planners seeded before skill recommendations existed still get it.
+const plannerSkillGuidanceMarker = "**Skill use and recommendations**"
+
+const plannerSkillGuidance = `
+
+**Skill use and recommendations**:
+- If the Skill tool is available, invoke every skill whose description clearly matches this planning round before substantive analysis. Skill guidance is session-local: loading it here does not transfer it to workers.
+- When creating an intent, you may include exact skill names from the Skill listing in add_intent's skills array. Recommendations are hints only: the worker must invoke the relevant skills itself and remains responsible for selecting skills even when you recommend none.`
 
 func plannerSystem(goal, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, Now: time.Now().Format("2006-01-02 15:04:05 MST")})
-	return body + artifactSpec(workDir)
+	out := body + artifactSpec(workDir)
+	if !strings.Contains(body, plannerSkillGuidanceMarker) {
+		out += plannerSkillGuidance
+	}
+	return out
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution

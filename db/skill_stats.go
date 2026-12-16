@@ -20,16 +20,16 @@ func (d *DB) RecordSkillInvocation(skillName, agentKey string) {
 
 // SkillStat is the aggregated per-skill invocation summary.
 type SkillStat struct {
-	SkillName string         `json:"skill_name"`
-	Calls     int64          `json:"calls"`
-	LastAt    *time.Time     `json:"last_at,omitempty"`
+	SkillName string           `json:"skill_name"`
+	Calls     int64            `json:"calls"`
+	LastAt    *time.Time       `json:"last_at,omitempty"`
 	ByAgent   map[string]int64 `json:"by_agent"` // agent_key → calls
 }
 
 // SkillStats returns per-skill aggregated stats (total calls, last invocation,
 // per-agent breakdown), newest-activity first.
 func (d *DB) SkillStats() ([]*SkillStat, error) {
-	rows, err := d.Query(`SELECT skill_name, agent_key, calls, last_at FROM skill_stats ORDER BY last_at DESC`)
+	rows, err := d.Query(`SELECT skill_name, agent_key, calls, last_at FROM skill_stats ORDER BY last_at DESC LIMIT 10000`)
 	if err != nil {
 		return nil, err
 	}
