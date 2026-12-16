@@ -1,7 +1,10 @@
 package db
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"time"
 )
 
@@ -27,14 +30,20 @@ type Task struct {
 	// PlanHeartbeatSeconds enables timer-driven planner rounds when positive.
 	// Zero (the default) disables heartbeat LLM calls.
 	PlanHeartbeatSeconds int `json:"plan_heartbeat_seconds"`
-	// CoverageRequired lets idle planner rounds dispatch gap intents from the
-	// scoped problem-domain ledger. False (the default) keeps coverage advisory.
+	// CoverageRequired makes final goal completion depend on the scoped
+	// problem-domain ledger. False (the default) keeps coverage advisory.
 	CoverageRequired bool `json:"coverage_required"`
 	// Truthful execution lifecycle fields (see task_lifecycle.go).
 	StartedAt       *time.Time `json:"started_at,omitempty"`
 	HeartbeatAt     *time.Time `json:"heartbeat_at,omitempty"`
 	RunToken        string     `json:"run_token,omitempty"`
 	LifecycleReason string     `json:"lifecycle_reason,omitempty"`
+	// Proof contract / evidence-gated completion fields.
+	TaskMode          string `json:"task_mode"`
+	MaxPlannerRounds  int    `json:"max_planner_rounds"`
+	PlannerRoundsUsed int    `json:"planner_rounds_used"`
+	CompletionID      string `json:"completion_id,omitempty"`
+	CompletionResult  string `json:"completion_result,omitempty"`
 }
 
 // IsTerminal reports whether a task status is a terminal (finished) state.
@@ -83,11 +92,11 @@ RETURNING id, status, paused, created_at`, name, description, goal, expID, llmPr
 	return t, tx.Commit()
 }
 
-const taskCols = `id, description, goal, exploration_id, status, paused, llm_profile_id, COALESCE(parent_ref,''), created_at, completed_at, COALESCE(timeout_seconds,0), first_run_at, deadline_at, COALESCE(name,''), COALESCE(egress,''), COALESCE(plan_heartbeat_seconds,0), COALESCE(coverage_required,false), started_at, heartbeat_at, COALESCE(run_token,''), COALESCE(lifecycle_reason,'')`
+const taskCols = `id, description, goal, exploration_id, status, paused, llm_profile_id, COALESCE(parent_ref,''), created_at, completed_at, COALESCE(timeout_seconds,0), first_run_at, deadline_at, COALESCE(name,''), COALESCE(egress,''), COALESCE(plan_heartbeat_seconds,0), COALESCE(coverage_required,false), started_at, heartbeat_at, COALESCE(run_token,''), COALESCE(lifecycle_reason,''), COALESCE(task_mode,'pentest'), COALESCE(max_planner_rounds,0), COALESCE(planner_rounds_used,0), COALESCE(completion_id,''), COALESCE(completion_result,'')`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.LLMProfileID, &t.ParentRef, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.FirstRunAt, &t.DeadlineAt, &t.Name, &t.Egress, &t.PlanHeartbeatSeconds, &t.CoverageRequired, &t.StartedAt, &t.HeartbeatAt, &t.RunToken, &t.LifecycleReason); err != nil {
+	if err := sc.Scan(&t.ID, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.LLMProfileID, &t.ParentRef, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.FirstRunAt, &t.DeadlineAt, &t.Name, &t.Egress, &t.PlanHeartbeatSeconds, &t.CoverageRequired, &t.StartedAt, &t.HeartbeatAt, &t.RunToken, &t.LifecycleReason, &t.TaskMode, &t.MaxPlannerRounds, &t.PlannerRoundsUsed, &t.CompletionID, &t.CompletionResult); err != nil {
 		return nil, err
 	}
 	return &t, nil
@@ -224,8 +233,8 @@ func (d *DB) SetPlanHeartbeatSeconds(id int64, seconds int) error {
 	return err
 }
 
-// SetCoverageRequired controls whether idle planner rounds dispatch coverage
-// gap intents. Advisory coverage remains visible either way.
+// SetCoverageRequired controls whether final goal completion requires the full
+// scoped problem-domain ledger. Advisory coverage remains visible either way.
 func (d *DB) SetCoverageRequired(id int64, required bool) error {
 	_, err := d.Exec(`UPDATE tasks SET coverage_required=$2 WHERE id=$1`, id, required)
 	return err
@@ -262,4 +271,155 @@ func (d *DB) DeleteTask(id int64) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// Task execution modes. Pentest/legacy keep the historical unlimited planner
+// behavior; proof tasks use an explicit planner-round budget and deliverable
+// verification gate.
+const (
+	TaskModePentest = "pentest"
+	TaskModeLegacy  = "legacy"
+	TaskModeProof   = "proof"
+)
+
+func validTaskMode(mode string) bool {
+	return mode == TaskModePentest || mode == TaskModeLegacy || mode == TaskModeProof
+}
+
+// ErrProofContractFrozen is returned when an already-started proof task's
+// contract would be weakened (mode changed away from proof or round budget cut
+// below the rounds already consumed).
+var ErrProofContractFrozen = errors.New("proof contract is frozen after execution started")
+
+// SetTaskProofContract validates and persists a task's execution mode and planner
+// round budget. Proof mode requires a positive budget; pentest/legacy retain
+// unlimited semantics (max rounds reset to 0, meaning unlimited). Once a proof
+// task has started executing, its mode cannot leave proof and its budget cannot
+// be reduced below planner_rounds_used; increasing the budget remains allowed.
+func (d *DB) SetTaskProofContract(taskID int64, mode string, maxRounds int) (bool, error) {
+	if !validTaskMode(mode) {
+		return false, fmt.Errorf("invalid task mode %q (want pentest, legacy, or proof)", mode)
+	}
+	if maxRounds < 0 {
+		return false, fmt.Errorf("max planner rounds must be >= 0")
+	}
+	if mode == TaskModeProof && maxRounds <= 0 {
+		return false, fmt.Errorf("proof mode requires max planner rounds > 0")
+	}
+	limit := maxRounds
+	if mode != TaskModeProof {
+		limit = 0
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var (
+		currentMode string
+		startedAt   *time.Time
+		roundsUsed  int
+	)
+	err = tx.QueryRow(`
+SELECT COALESCE(task_mode,'pentest'), started_at, COALESCE(planner_rounds_used,0)
+FROM tasks
+WHERE id=$1 AND deleted_at IS NULL AND COALESCE(completion_id,'')=''
+FOR UPDATE`, taskID).Scan(&currentMode, &startedAt, &roundsUsed)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if currentMode == TaskModeProof && startedAt != nil {
+		if mode != TaskModeProof {
+			return false, fmt.Errorf("%w: cannot change mode from proof to %s", ErrProofContractFrozen, mode)
+		}
+		if limit < roundsUsed {
+			return false, fmt.Errorf("%w: max planner rounds %d is below planner rounds already used %d", ErrProofContractFrozen, limit, roundsUsed)
+		}
+	}
+	res, err := tx.Exec(`
+UPDATE tasks
+   SET task_mode=$2, max_planner_rounds=$3
+ WHERE id=$1`, taskID, mode, limit)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if n != 1 {
+		return false, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ReservePlannerRound atomically consumes one planner round from a proof task's
+// budget. Legacy/pentest tasks remain allowed without incrementing a counter.
+// Callers must not dispatch new work when allowed is false.
+func (d *DB) ReservePlannerRound(taskID int64) (allowed bool, used, limit int, err error) {
+	uerr := d.QueryRow(`
+UPDATE tasks
+   SET planner_rounds_used = planner_rounds_used + 1
+ WHERE id=$1 AND deleted_at IS NULL
+   AND COALESCE(completion_id,'')=''
+   AND task_mode='proof' AND max_planner_rounds > 0
+   AND planner_rounds_used < max_planner_rounds
+RETURNING planner_rounds_used, max_planner_rounds`, taskID).Scan(&used, &limit)
+	if uerr == nil {
+		return true, used, limit, nil
+	}
+	if uerr.Error() != "sql: no rows in result set" {
+		return false, 0, 0, uerr
+	}
+	var mode, completionID string
+	var usedNow, limitNow int
+	err = d.QueryRow(`SELECT COALESCE(task_mode,'pentest'), COALESCE(planner_rounds_used,0), COALESCE(max_planner_rounds,0), COALESCE(completion_id,'')
+FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&mode, &usedNow, &limitNow, &completionID)
+	if err != nil {
+		if err.Error() == "sql: no rows in result set" {
+			return false, 0, 0, fmt.Errorf("task %d not found", taskID)
+		}
+		return false, 0, 0, err
+	}
+	if completionID != "" {
+		return false, usedNow, limitNow, nil
+	}
+	if mode != TaskModeProof || limitNow <= 0 {
+		// Legacy/pentest: allowed, no count is consumed.
+		return true, usedNow, limitNow, nil
+	}
+	return false, usedNow, limitNow, nil
+}
+
+// CanDispatchNewWork reports whether a task may still create new exploration
+// intents. Proof tasks whose planner-round budget is fully consumed enter final
+// judgment mode: only goal conclusions using existing evidence are allowed.
+// Completed tasks never accept new work.
+func (d *DB) CanDispatchNewWork(taskID int64) (bool, string, error) {
+	var mode string
+	var used, limit int
+	var completionID string
+	err := d.QueryRow(`SELECT COALESCE(task_mode,'pentest'), COALESCE(planner_rounds_used,0),
+       COALESCE(max_planner_rounds,0), COALESCE(completion_id,'')
+FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&mode, &used, &limit, &completionID)
+	if err != nil {
+		if err.Error() == "sql: no rows in result set" {
+			return false, "task not found", nil
+		}
+		return false, "", err
+	}
+	if completionID != "" {
+		return false, "task completion manifest already exists", nil
+	}
+	if mode == TaskModeProof && limit > 0 && used >= limit {
+		return false, fmt.Sprintf("planner round budget exhausted (%d/%d): final mode allows only evidence-based goal conclusions, not new intents", used, limit), nil
+	}
+	return true, "", nil
 }

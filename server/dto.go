@@ -47,11 +47,16 @@ type TaskDTO struct {
 	LLMProfileID     *int64        `json:"llm_profile_id,omitempty"` // LLM profile used for this task; nil = default
 	TimeoutSeconds   int           `json:"timeout_seconds"`          // task-level timeout (seconds); 0 = unlimited. Used to backfill the edit form.
 	Egress           string        `json:"egress,omitempty"`         // egress proxy: '' = follow global | 'direct' = direct | 'proxy' = global proxy
-	CoverageRequired bool          `json:"coverage_required"`        // idle rounds dispatch coverage gap intents
-	// Truthful persisted lifecycle fields (additive).
-	StartedAt       string `json:"started_at,omitempty"`
-	HeartbeatAt     string `json:"heartbeat_at,omitempty"`
-	LifecycleReason string `json:"lifecycle_reason,omitempty"`
+	CoverageRequired bool          `json:"coverage_required"`        // strict problem-domain completion gate
+	// Truthful persisted lifecycle / proof-contract fields (additive).
+	StartedAt         string `json:"started_at,omitempty"`
+	HeartbeatAt       string `json:"heartbeat_at,omitempty"`
+	LifecycleReason   string `json:"lifecycle_reason,omitempty"`
+	TaskMode          string `json:"task_mode,omitempty"`
+	MaxPlannerRounds  int    `json:"max_planner_rounds"`
+	PlannerRoundsUsed int    `json:"planner_rounds_used"`
+	CompletionID      string `json:"completion_id,omitempty"`
+	CompletionResult  string `json:"completion_result,omitempty"`
 }
 
 // TokenTotalDTO is a whole-task (all agents) token aggregate.
@@ -72,23 +77,32 @@ func tokenTotalDTO(u db.TokenUsage) TokenTotalDTO {
 }
 
 func taskDTO(t *Task, status string) TaskDTO {
+	mode := t.TaskMode
+	if mode == "" {
+		mode = db.TaskModePentest
+	}
 	dto := TaskDTO{
-		ID:               t.ID,
-		ExplorationID:    t.ExpID,
-		Name:             t.Name,
-		Description:      t.Description,
-		Goal:             t.Goal,
-		Status:           status,
-		CreatedAt:        rfc3339(time.Unix(t.CreatedAt, 0)),
-		CreatedUnix:      t.CreatedAt,
-		CompletedAt:      completedRFC(t.CompletedAt),
-		CompletedUnix:    t.CompletedAt,
-		Paused:           t.isPaused(),
-		LLMProfileID:     t.LLMProfileID,
-		TimeoutSeconds:   t.TimeoutSeconds,
-		Egress:           t.Egress,
-		CoverageRequired: t.CoverageRequired,
-		LifecycleReason:  t.LifecycleReason,
+		ID:                t.ID,
+		ExplorationID:     t.ExpID,
+		Name:              t.Name,
+		Description:       t.Description,
+		Goal:              t.Goal,
+		Status:            status,
+		CreatedAt:         rfc3339(time.Unix(t.CreatedAt, 0)),
+		CreatedUnix:       t.CreatedAt,
+		CompletedAt:       completedRFC(t.CompletedAt),
+		CompletedUnix:     t.CompletedAt,
+		Paused:            t.isPaused(),
+		LLMProfileID:      t.LLMProfileID,
+		TimeoutSeconds:    t.TimeoutSeconds,
+		Egress:            t.Egress,
+		CoverageRequired:  t.CoverageRequired,
+		LifecycleReason:   t.LifecycleReason,
+		TaskMode:          mode,
+		MaxPlannerRounds:  t.MaxPlannerRounds,
+		PlannerRoundsUsed: t.PlannerRoundsUsed,
+		CompletionID:      t.CompletionID,
+		CompletionResult:  t.CompletionResult,
 	}
 	if t.StartedAt != nil {
 		dto.StartedAt = rfc3339(*t.StartedAt)
@@ -100,13 +114,21 @@ func taskDTO(t *Task, status string) TaskDTO {
 }
 
 // applyPersistedTask overlays the authoritative persisted task row onto a DTO
-// so lifecycle_reason/heartbeat_at reflect PostgreSQL even if the in-memory
-// handle has not been refreshed.
+// so lifecycle_reason/completion_result/heartbeat_at and proof contract fields
+// reflect PostgreSQL even if the in-memory handle has not been refreshed.
 func (d *TaskDTO) applyPersistedTask(pt *db.Task) {
 	if d == nil || pt == nil {
 		return
 	}
 	d.LifecycleReason = pt.LifecycleReason
+	d.CompletionID = pt.CompletionID
+	d.CompletionResult = pt.CompletionResult
+	d.TaskMode = pt.TaskMode
+	if d.TaskMode == "" {
+		d.TaskMode = db.TaskModePentest
+	}
+	d.MaxPlannerRounds = pt.MaxPlannerRounds
+	d.PlannerRoundsUsed = pt.PlannerRoundsUsed
 	d.StartedAt = ""
 	if pt.StartedAt != nil {
 		d.StartedAt = rfc3339(*pt.StartedAt)

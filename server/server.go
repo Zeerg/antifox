@@ -3,7 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
-
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -40,6 +40,8 @@ type Server struct {
 	skillDir string // root directory for skill subdirectories
 	dataDir  string // data root; report .docx files are written under dataDir/reports
 	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+
+	completionChange func(taskID int64) // optional completion review/verify wake hook (nil = engine re-evaluation)
 
 	loginLimiter *loginLimiter // login-failure rate-limit/lockout (per IP + account)
 
@@ -418,6 +420,7 @@ func (s *Server) buildPlannerWorker(prov llm.Provider, cfg agent.Config) (*agent
 	// traffic host tools flow through ToolAugment for every agent and are filtered by
 	// the tools-table binding (default = worker), so worker behavior is unchanged.
 	wk := agent.NewWorker(wkProv, wkCfg.Model, s.m.dir, tx, wkCfg.CompactionWindow(), s.agentMaxTurns("worker"))
+	wk.SetDeliverableSnapshotter(workspaceDeliverableSnapshotter(s.m.dir))
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	wk.SetTrafficResolver(s.resolveFindingTraffic) // record-time: resolve finding steps → traffic exchange ids
@@ -658,6 +661,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.control)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/control", s.controlIntent)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/messages", s.sendWorkerMessage)
+	// Evidence-gated completion API (operator review/verification over authenticated identity).
+	s.RegisterCompletionAPI(mux, completionActorFromAccess)
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.editTask)
 	mux.HandleFunc("GET /api/tasks/{id}/intercept-rules", s.taskInterceptListRules)
 	mux.HandleFunc("POST /api/tasks/{id}/intercept-rules", s.taskInterceptCreateRule)
@@ -1096,6 +1101,35 @@ type editTaskReq struct {
 	Egress               string `json:"egress"`
 	PlanHeartbeatSeconds *int   `json:"plan_heartbeat_seconds,omitempty"`
 	CoverageRequired     *bool  `json:"coverage_required,omitempty"`
+	TaskMode             string `json:"task_mode,omitempty"`
+	MaxPlannerRounds     *int   `json:"max_planner_rounds,omitempty"`
+}
+
+// normalizeProofContract validates execution mode + planner-round budget before
+// any write. An omitted mode preserves the pentest default.
+func normalizeProofContract(mode string, maxRounds int, hasRounds bool) (string, int, error) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		mode = db.TaskModePentest
+	}
+	switch mode {
+	case db.TaskModePentest, db.TaskModeLegacy, db.TaskModeProof:
+	default:
+		return "", 0, fmt.Errorf("invalid task mode %q (want pentest, legacy, or proof)", mode)
+	}
+	if !hasRounds {
+		maxRounds = 0
+	}
+	if maxRounds < 0 {
+		return "", 0, fmt.Errorf("max planner rounds must be >= 0")
+	}
+	if mode == db.TaskModeProof && maxRounds <= 0 {
+		return "", 0, fmt.Errorf("proof mode requires max_planner_rounds > 0")
+	}
+	if mode != db.TaskModeProof {
+		maxRounds = 0
+	}
+	return mode, maxRounds, nil
 }
 
 // editTask edits a task's fields in place (no delete-recreate). name/timeout/LLM take effect
@@ -1119,6 +1153,58 @@ func (s *Server) editTask(w http.ResponseWriter, r *http.Request) {
 	if req.LLMProfileID != nil {
 		if _, ok := s.loadProfileConfig(*req.LLMProfileID); !ok {
 			writeErr(w, 400, "the selected LLM profile does not exist or has no API key")
+			return
+		}
+	}
+	var proofMode string
+	var proofRounds int
+	updateProof := strings.TrimSpace(req.TaskMode) != "" || req.MaxPlannerRounds != nil
+	if updateProof {
+		taskID, err := strconv.ParseInt(t.ID, 10, 64)
+		if err != nil {
+			writeErr(w, 400, "invalid task id")
+			return
+		}
+		pt, err := s.m.pg.GetTask(taskID)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if pt == nil {
+			writeErr(w, 404, "task not found")
+			return
+		}
+		currentMode := pt.TaskMode
+		if currentMode == "" {
+			currentMode = db.TaskModePentest
+		}
+		mode := currentMode
+		if strings.TrimSpace(req.TaskMode) != "" {
+			mode = req.TaskMode
+		}
+		rounds := pt.MaxPlannerRounds
+		hasRounds := true
+		if req.MaxPlannerRounds != nil {
+			rounds = *req.MaxPlannerRounds
+		}
+		proofMode, proofRounds, err = normalizeProofContract(mode, rounds, hasRounds)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	if updateProof {
+		ok, err := s.m.SetTaskProofContract(t.ID, proofMode, proofRounds)
+		if err != nil {
+			status := 500
+			if errors.Is(err, db.ErrProofContractFrozen) {
+				status = 409
+			}
+			writeErr(w, status, err.Error())
+			return
+		}
+		if !ok {
+			writeErr(w, 409, "task proof contract cannot be updated after completion or task not found")
 			return
 		}
 	}
@@ -1318,7 +1404,9 @@ type createTaskReq struct {
 	TimeoutSeconds       int    `json:"timeout_seconds"`          // task-level timeout (seconds); 0/omitted = unlimited
 	Egress               string `json:"egress"`                   // egress proxy: '' = follow global | 'direct' = direct | 'proxy' = use global proxy
 	PlanHeartbeatSeconds int    `json:"plan_heartbeat_seconds"`   // 0/omitted = heartbeat disabled
-	CoverageRequired     bool   `json:"coverage_required"`        // true = idle rounds dispatch coverage gap intents
+	CoverageRequired     bool   `json:"coverage_required"`        // true = final goal requires scoped domain coverage
+	TaskMode             string `json:"task_mode,omitempty"`      // pentest (default) | legacy | proof
+	MaxPlannerRounds     *int   `json:"max_planner_rounds,omitempty"`
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -1341,9 +1429,27 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if req.TimeoutSeconds < 0 {
 		req.TimeoutSeconds = 0
 	}
+	proofRounds := 0
+	if req.MaxPlannerRounds != nil {
+		proofRounds = *req.MaxPlannerRounds
+	}
+	taskMode, maxRounds, err := normalizeProofContract(req.TaskMode, proofRounds, req.MaxPlannerRounds != nil)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	t, err := s.m.CreateTask(strings.TrimSpace(req.Name), req.Description, req.Goal, strings.TrimSpace(req.Egress), req.LLMProfileID, req.TimeoutSeconds)
 	if err != nil {
 		writeErr(w, 500, err.Error())
+		return
+	}
+	if ok, err := s.m.SetTaskProofContract(t.ID, taskMode, maxRounds); err != nil {
+		_ = s.m.DeleteTask(t.ID)
+		writeErr(w, 500, err.Error())
+		return
+	} else if !ok {
+		_ = s.m.DeleteTask(t.ID)
+		writeErr(w, 409, "task proof contract could not be applied")
 		return
 	}
 	if req.PlanHeartbeatSeconds != 0 {
@@ -1520,8 +1626,8 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	// Refresh persisted lifecycle fields so the single-task API reports
-	// interrupted/terminal states truthfully without a reload.
+	// Refresh persisted lifecycle/proof fields so the single-task API reports
+	// interrupted/awaiting/terminal states truthfully without a reload.
 	if refreshed := s.m.SyncTaskHandleFromPG(id); refreshed != nil {
 		t = refreshed
 	}

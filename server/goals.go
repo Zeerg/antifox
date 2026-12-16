@@ -7,6 +7,7 @@ import (
 
 	"antifox/agent"
 	"antifox/db"
+	"antifox/engine/harness"
 	"antifox/llmrec"
 )
 
@@ -29,8 +30,12 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 	// so FromEnv returned empty and every task silently fell back to the crude rule
 	// splitter (which shredded URLs / made meaningless 2-way splits).
 	var specs []goalSpec
+	var goalHooks harness.HookRunner
+	if t.Guard != nil {
+		goalHooks = t.Guard.Hooks()
+	}
 	if cfg, ok := s.goalsLLMConfig(t); ok {
-		for _, g := range agent.DecomposeGoals(ctx, cfg, t.Goal, t.Description, emit) {
+		for _, g := range agent.DecomposeGoals(ctx, cfg, t.Goal, t.Description, emit, goalHooks, t.Store) {
 			if strings.TrimSpace(g.Text) != "" {
 				specs = append(specs, goalSpec{Text: g.Text, VulnClass: g.VulnClass})
 			}

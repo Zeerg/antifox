@@ -26,7 +26,12 @@ const (
 	settleDrainGrace     = 90 * time.Second // upper bound for waiting on in-flight workers to wrap up gracefully; past this → hard cancel
 	deadlinePollInterval = 2 * time.Second  // poll interval while the deadline is unstamped / the LLM isn't ready
 	deadlineMaxSleep     = 30 * time.Second // longest single sleep (enables periodic terminal-state re-checks)
+	settleFinalizeTries  = 3                // finalization attempts after the final judgment before the task times out
 )
+
+// settleFinalizeRetryDelay is the pause between wrap-up finalization attempts
+// (a var so tests can shorten it).
+var settleFinalizeRetryDelay = 5 * time.Second
 
 // ---------- settling state ----------
 
@@ -63,9 +68,13 @@ func (e *Engine) taskDeadline(t *Task) int64 {
 	if v, ok := e.deadline.Load(t.ID); ok {
 		return v.(int64)
 	}
-	if t.DeadlineAt > 0 {
-		e.deadline.Store(t.ID, t.DeadlineAt)
-		return t.DeadlineAt
+	// DeadlineAt is written under the manager lock (first-run stamping, rerun).
+	e.m.mu.RLock()
+	dl := t.DeadlineAt
+	e.m.mu.RUnlock()
+	if dl > 0 {
+		e.deadline.Store(t.ID, dl)
+		return dl
 	}
 	return 0
 }
@@ -175,26 +184,88 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	}
 
 	// 5. one final planner round (task-timeout text, last goal judgment, no new intents).
-	met := e.runFinalPlannerRound(ctx, t)
+	_ = e.runFinalPlannerRound(ctx, t)
+	e.wrapUpJudged.Store(t.ID, true)
 
-	// 6. Set terminal status (guarded): met → done(completed); else timeout. If the
-	// normal path already landed done first, the guard refuses to overwrite it,
-	// preserving completed semantics.
-	status := "timeout"
-	reason := "timeout"
-	if met {
-		status = "done"
-		reason = "goal_met"
+	// 6. Evidence-gated completion: only the DB gate + immutable manifest can
+	// finalize a task as done. A model assertion alone is never sufficient.
+	ev, ferr := e.finalizeWrapUp(ctx, t)
+	if ferr != nil {
+		if ctx.Err() != nil {
+			// Engine shutdown: the restarted coordinator re-runs the wrap-up.
+			log.Printf("[deadline] task %s finalization interrupted by shutdown: %v", t.ID, ferr)
+			return
+		}
+		// No planner round follows the wrap-up, so a persistent snapshot or
+		// manifest failure ends the run. Timeout stays completable: an operator
+		// review or verification re-runs the gate and can still finalize it.
+		log.Printf("[deadline] task %s finalization failed after %d attempts: %v", t.ID, settleFinalizeTries, ferr)
+		e.timeoutAfterWrapUp(t, "completion_failed")
+		return
 	}
-	won, err := e.setTaskTerminal(t.ID, status, reason, true)
+	if ev.Finalized {
+		log.Printf("[deadline] task %s wrap-up finalized with completion manifest %s", t.ID, ev.ManifestID)
+		return
+	}
+	if ev.Awaiting {
+		// Waiting on operator review/verification: keep the task non-terminal so
+		// the operator action can re-trigger completion.
+		log.Printf("[deadline] task %s wrap-up awaiting operator action (%s)", t.ID, ev.Reason)
+		if perr := e.persistCompletionPending(t, true, ev.Reason); perr != nil {
+			log.Printf("[deadline] task %s failed to persist awaiting state: %v", t.ID, perr)
+		}
+		return
+	}
+
+	// Otherwise the task did not meet the evidence gate: timeout is the
+	// terminal outcome (inconclusive, never a negative goal conclusion).
+	e.timeoutAfterWrapUp(t, "timeout")
+}
+
+// finalizeWrapUp runs the completion gate for the wrap-up, retrying errors a
+// bounded number of times because no later planner round will retry them.
+func (e *Engine) finalizeWrapUp(ctx context.Context, t *Task) (completionEvaluation, error) {
+	var ev completionEvaluation
+	var err error
+	for attempt := 1; attempt <= settleFinalizeTries; attempt++ {
+		if ev, err = e.finalizeTaskCompletion(ctx, t); err == nil {
+			return ev, nil
+		}
+		if attempt < settleFinalizeTries {
+			log.Printf("[deadline] task %s finalization attempt %d failed, retrying: %v", t.ID, attempt, err)
+			if sleepCtx(ctx, settleFinalizeRetryDelay) {
+				return ev, err
+			}
+		}
+	}
+	return ev, err
+}
+
+// timeoutAfterWrapUp sets the guarded terminal timeout. If the normal path
+// already landed done first, the guard refuses to overwrite it.
+func (e *Engine) timeoutAfterWrapUp(t *Task, reason string) {
+	won, err := e.setTaskTerminal(t.ID, "timeout", reason, true)
 	switch {
 	case err != nil:
 		log.Printf("[deadline] task %s failed to set terminal status: %v", t.ID, err)
 	case won:
-		log.Printf("[deadline] task %s wrap-up done, terminal=%s", t.ID, status)
+		log.Printf("[deadline] task %s wrap-up done, terminal=timeout (%s)", t.ID, reason)
 	default:
 		log.Printf("[deadline] task %s already terminal at wrap-up — keeping original status", t.ID)
 	}
+}
+
+// reopenedAfterWrapUp handles an operator-triggered completion re-evaluation
+// that leaves a task neither done nor awaiting an operator. Once the deadline
+// wrap-up has made its final judgment no planner round or timer will run for
+// the task again, so it times out instead of returning to running. Reports
+// whether it took over the task's state.
+func (e *Engine) reopenedAfterWrapUp(t *Task, reason string) bool {
+	if judged, _ := e.wrapUpJudged.Load(t.ID); judged != true {
+		return false
+	}
+	e.timeoutAfterWrapUp(t, reason)
+	return true
 }
 
 // runFinalPlannerRound drives exactly ONE terminal planner round with the
@@ -212,6 +283,18 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 		planner, _ = e.snapshotFor(t)
 	}
 	emit := func(r db.Activity) { e.emitActivity(t, r) }
+	tTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	if tTaskID > 0 && e.m != nil && e.m.pg != nil {
+		allowed, used, limit, err := e.m.pg.ReservePlannerRound(tTaskID)
+		if err != nil {
+			log.Printf("[deadline] task %s failed to reserve final planner round: %v", t.ID, err)
+			return false
+		}
+		if !allowed {
+			log.Printf("[deadline] task %s planner round budget exhausted (%d/%d); skipping final model call", t.ID, used, limit)
+			return false
+		}
+	}
 	e.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: fmt.Sprintf("task-timeout wrap-up · final judgment (round %d)", e.nextPlannerRound(t.ID))})
 	// standalone ctx (not on execCancel — pause/hard-cancel must not interrupt this last round), with Final injecting the task-timeout text.
@@ -219,17 +302,23 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 	fctx = audit.WithSpan(fctx, audit.NewSpanID())
 	fctx = intercept.WithTaskContext(fctx, t.ID, "planner", emit)
 	e.incInflight(t.ID)
-	tTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	var plannerHooks harness.HookRunner
 	if t.Guard != nil {
 		plannerHooks = t.Guard.Hooks()
 	}
-	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, t.drainTriggers(), emit, plannerHooks)
+	var planMet bool
+	var reason string
+	var err error
+	if e.planOverride != nil {
+		planMet, reason, err = e.planOverride(fctx, tTaskID)
+	} else {
+		planMet, reason, err = planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, t.drainTriggers(), emit, plannerHooks)
+	}
 	e.decInflight(t.ID)
 	if err != nil {
 		log.Printf("[deadline] task %s final planning error: %v", t.ID, err)
-	} else if met {
-		log.Printf("[deadline] task %s final judgment: goal achieved: %s", t.ID, reason)
+	} else if planMet {
+		log.Printf("[deadline] task %s final judgment: goal achieved (assertion only; DB gate decides completion): %s", t.ID, reason)
 	}
-	return met
+	return planMet
 }

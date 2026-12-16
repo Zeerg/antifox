@@ -65,6 +65,9 @@ type Worker struct {
 	trafficResolver func(taskID int64, repro json.RawMessage) json.RawMessage
 	// findingNotifier wakes the owning task's planner mid-run after a durable write.
 	findingNotifier func(taskID, intentID int64, summary string)
+	// deliverableSnapshotter is the host callback for submit_deliverable
+	// snapshotting/hashing (nil = the tool fails safely).
+	deliverableSnapshotter DeliverableSnapshotFunc
 }
 
 // SetRunTimeout configures the per-intent wall-clock budget for the main
@@ -115,7 +118,9 @@ func hasWorkerChatMessage(messages []llm.Message, requestID string) bool {
 }
 
 // RunDir returns the dedicated per-intent working directory under the shared
-// data/work root. Workers run with this directory as their CWD.
+// data/work root. Workers run with this directory as their CWD, so deliverable
+// source paths resolve against it, and completion finalization uses the same
+// directory for the producing intent.
 func RunDir(base string, taskID, intentID int64) string {
 	dir := filepath.Join(base, "tasks", strconv.FormatInt(taskID, 10))
 	if intentID > 0 {
@@ -150,6 +155,13 @@ func (w *Worker) SetTrafficResolver(fn func(taskID int64, repro json.RawMessage)
 // SetFindingNotifier wires mid-run finding wake-ups through the host task registry.
 func (w *Worker) SetFindingNotifier(fn func(taskID, intentID int64, summary string)) {
 	w.findingNotifier = fn
+}
+
+// SetDeliverableSnapshotter wires the host callback that snapshots and hashes a
+// deliverable file for submit_deliverable. Without it, submit_deliverable fails
+// safely and records nothing.
+func (w *Worker) SetDeliverableSnapshotter(fn DeliverableSnapshotFunc) {
+	w.deliverableSnapshotter = fn
 }
 
 // proxyEnv builds the Bash-subprocess env that routes child-command HTTP through
@@ -204,6 +216,7 @@ Available tools:
 - report_finding: confirmed vulnerability → record (with PoC, pass intent_id = the intent id you were handed). **Use it only if YOU actually triggered the vulnerability in this run and obtained reproducible evidence (request/response or command output).** NEVER report these as confirmed findings: matching a CVE only by version/fingerprint, "the parameter looks injectable", inference from external vuln DBs/changelogs/code diffs alone. **Do not substitute CVE-DB lookups or "comparing patch versions" for actually triggering it.** If you can't trigger it but there's genuine suspicion, record a confidence=inferred fact with record_fact (describe the suspected point + why you couldn't trigger it) and let the planner dispatch a follow-up intent — don't force it into a finding.
   **[Always fill the structured reproduction]** (you just ran it — you know each step best; nobody can reconstruct it accurately later): entry_point (the key endpoint that triggers the vuln: method+URL) · prerequisites (what's needed to reproduce: required account/role/prior steps; if a test account is needed, explain [how to register it] — the endpoint + key request essentials, so a human can reproduce from zero) · steps (ordered steps; each step's request = the verbatim request you actually sent [word-for-word, don't rewrite/fabricate], response = that step's real response verbatim [status code + key headers + key body excerpt — taken verbatim from the real return; if too long keep the parts that prove the issue], expected = one-sentence expectation/conclusion for that step, proves = what it proves) · provenance (the vuln's attack-chain origin/dependencies). Give verbatim requests and responses whenever possible — this reproduction directly determines whether the report can be reproduced by a human, so fill it in carefully.
 - **Problem-domain coverage**: the overview's coverage.class_gaps ledger records which domains have conclusions on each asset. After the assigned lead is complete, cheaply check adjacent in-scope domains only when doing so stays inside the intent boundary. Record each conclusion with record_fact and explicitly name the domain (auth/authz/injection/xss/ssrf/file/logic/exposure/service). A negative result such as "tested SSRF; no controllable request target found" counts as tested; without the domain name the planner treats it as untested. Missing means unrecorded testing, never proof of vulnerability.
+- **Deliverable declaration**: when this task requires a deliverable file, write it in your intent working directory and call submit_deliverable with its path relative to that directory (for example deliverables/report.md). Pass only the path — the host snapshots and hashes the real file (never supply a hash or size). A declaration stays unverified until an operator verifies it.
 - list_assets (queries assets, not exploration nodes) / asset_neighbors / list_facts (exploration facts) / list_findings (vulnerabilities) / node_detail (exploration node id, not asset id): query context on demand.
 - [Use only when necessary — most context is already in this session] search_all_worker_traces / list_worker_traces / get_worker_trace: **reusing information across works** (things that appeared in other works' execution but were never written into facts). You can't see the exploration graph, but you can: search_all_worker_traces(q) to keyword-search all works' processes (results carry intent_id); list_worker_traces to see which works ran; get_worker_trace(intent_id) for a work's step summary; get_worker_trace(intent_id, step_ids=[…]) to fetch full content of specific steps (≤5 at a time). **Only for reusing others' observations and avoiding duplicate work — it does NOT change your task boundary (you still do only your one intent).**
 
@@ -280,6 +293,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx := NewToolSet(ts, name)
 	tsx.SetTaskID(taskID)
 	tsx.SetTrafficResolver(w.trafficResolver)
+	tsx.SetDeliverableSnapshotter(w.deliverableSnapshotter)
 	if w.findingNotifier != nil {
 		tsx.SetFindingNotifier(func(intentID int64, summary string) {
 			w.findingNotifier(taskID, intentID, summary)
@@ -305,7 +319,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// too, but only for awareness; the intent sits last, in the most prominent spot.
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
-	system, boundary := deferredSystem(workerSystem(w.proxyAddr, runDir)+overview+renderIntentTask(intent), def)
+	system, boundary := deferredSystem(workerSystem(w.proxyAddr, runDir)+constraintBlock(ts)+overview+renderIntentTask(intent), def)
 	// The task-level deadline (injected via ctx) clamps this run's wall-clock budget and selects the wrap-up text (see taskclock.go).
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
@@ -376,6 +390,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 
 	s := agentcore.NewSession(opts)
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
+
 	// A deterministic session id makes every retry, task resume, process restart,
 	// and paused-intent continuation reload the same full-fidelity conversation.
 	// A corrupt transcript is an error, not permission to repeat completed work.

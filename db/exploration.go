@@ -380,6 +380,15 @@ func (s *ExplorationStore) CountByKindState(kind, state string) (int, error) {
 	return count, err
 }
 
+// GoalCompletion reports the total number of goals and how many goals other
+// than exceptGoal are not met. It is a set-based replacement for capped list
+// scans in the completion path.
+func (s *ExplorationStore) GoalCompletion(exceptGoal int64) (total, unmet int, err error) {
+	err = s.db.QueryRow(`SELECT count(*), count(*) FILTER (WHERE id<>$2 AND state<>'met')
+		FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal'`, s.expID, exceptGoal).Scan(&total, &unmet)
+	return total, unmet, err
+}
+
 // GetNode returns one node of this exploration by id (nil, nil if not found).
 func (s *ExplorationStore) GetNode(id int64) (*Node, error) {
 	n, err := scanNode(s.db.QueryRow(`SELECT `+nodeCols+` FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, id, s.expID))

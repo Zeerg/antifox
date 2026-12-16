@@ -60,15 +60,20 @@ type Task struct {
 	heartbeatMu          sync.RWMutex
 	planHeartbeatSeconds int
 	// coverageRequired mirrors tasks.coverage_required for DTOs; the DB is the
-	// source of truth for the coverage backstop.
+	// source of truth for completion gating.
 	CoverageRequired bool
-	// Truthful lifecycle fields mirrored from the persisted task row. The DB is
-	// the source of truth; these keep raw task JSON and DTOs consistent without
-	// a reload.
-	StartedAt       *time.Time `json:"started_at,omitempty"`
-	HeartbeatAt     *time.Time `json:"heartbeat_at,omitempty"`
-	RunToken        string     `json:"-"`
-	LifecycleReason string     `json:"lifecycle_reason,omitempty"`
+	// Truthful lifecycle / proof-contract fields mirrored from the persisted task
+	// row. The DB is the source of truth; these keep raw task JSON and DTOs
+	// consistent without a reload.
+	StartedAt         *time.Time `json:"started_at,omitempty"`
+	HeartbeatAt       *time.Time `json:"heartbeat_at,omitempty"`
+	RunToken          string     `json:"-"`
+	LifecycleReason   string     `json:"lifecycle_reason,omitempty"`
+	TaskMode          string     `json:"task_mode,omitempty"`
+	MaxPlannerRounds  int        `json:"max_planner_rounds"`
+	PlannerRoundsUsed int        `json:"planner_rounds_used"`
+	CompletionID      string     `json:"completion_id,omitempty"`
+	CompletionResult  string     `json:"completion_result,omitempty"`
 
 	// pendingTriggers accumulates concrete graph deltas until the next planning
 	// round consumes them. Debouncing coalesces bursts without losing event detail.
@@ -696,19 +701,27 @@ func (m *Manager) taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore) *Task 
 		TimeoutSeconds: pt.TimeoutSeconds, FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Egress: pt.Egress,
 		Store:  store, Guard: m.newGuard(m.interceptor), notify: make(chan struct{}, 1), heartbeatConfig: make(chan struct{}, 1),
-		CoverageRequired: pt.CoverageRequired,
-		StartedAt:        pt.StartedAt,
-		HeartbeatAt:      pt.HeartbeatAt,
-		RunToken:         pt.RunToken,
-		LifecycleReason:  pt.LifecycleReason,
+		CoverageRequired:  pt.CoverageRequired,
+		StartedAt:         pt.StartedAt,
+		HeartbeatAt:       pt.HeartbeatAt,
+		RunToken:          pt.RunToken,
+		LifecycleReason:   pt.LifecycleReason,
+		TaskMode:          pt.TaskMode,
+		MaxPlannerRounds:  pt.MaxPlannerRounds,
+		PlannerRoundsUsed: pt.PlannerRoundsUsed,
+		CompletionID:      pt.CompletionID,
+		CompletionResult:  pt.CompletionResult,
+	}
+	if t.TaskMode == "" {
+		t.TaskMode = pgdb.TaskModePentest
 	}
 	t.setHeartbeatSeconds(pt.PlanHeartbeatSeconds)
 	return t
 }
 
-// SyncTaskHandleFromPG refreshes a live task handle's persisted lifecycle
-// fields from the tasks row. It returns the handle unchanged if the row cannot
-// be loaded.
+// SyncTaskHandleFromPG refreshes a live task handle's persisted lifecycle and
+// proof-contract fields from the tasks row. It returns the handle unchanged if
+// the row cannot be loaded.
 func (m *Manager) SyncTaskHandleFromPG(id string) *Task {
 	if m == nil || m.pg == nil {
 		return nil
@@ -734,6 +747,14 @@ func (m *Manager) SyncTaskHandleFromPG(id string) *Task {
 		cur.HeartbeatAt = pt.HeartbeatAt
 		cur.RunToken = pt.RunToken
 		cur.LifecycleReason = pt.LifecycleReason
+		cur.TaskMode = pt.TaskMode
+		if cur.TaskMode == "" {
+			cur.TaskMode = pgdb.TaskModePentest
+		}
+		cur.MaxPlannerRounds = pt.MaxPlannerRounds
+		cur.PlannerRoundsUsed = pt.PlannerRoundsUsed
+		cur.CompletionID = pt.CompletionID
+		cur.CompletionResult = pt.CompletionResult
 	}
 	m.mu.Unlock()
 	return t
@@ -1040,6 +1061,33 @@ func (m *Manager) TransitionTaskRun(id string, from []string, to, reason, token 
 	if pgdb.IsTerminal(to) {
 		m.emitTaskStopped(id, to)
 	}
+	return true, nil
+}
+
+// SetTaskProofContract validates and persists a task's execution mode and
+// planner-round budget, then mirrors it on the live handle.
+func (m *Manager) SetTaskProofContract(id, mode string, maxRounds int) (bool, error) {
+	if m == nil || m.pg == nil {
+		return false, nil
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return false, err
+	}
+	ok, err := m.pg.SetTaskProofContract(n, mode, maxRounds)
+	if err != nil || !ok {
+		return ok, err
+	}
+	limit := maxRounds
+	if mode != pgdb.TaskModeProof {
+		limit = 0
+	}
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil {
+		t.TaskMode = mode
+		t.MaxPlannerRounds = limit
+	}
+	m.mu.Unlock()
 	return true, nil
 }
 

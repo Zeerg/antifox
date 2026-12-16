@@ -151,7 +151,7 @@ CREATE TABLE IF NOT EXISTS exploration_nodes (
     CONSTRAINT ck_node_state CHECK (
         (kind='begin'   AND state IN ('open')) OR
         (kind='intent'  AND state IN ('open','running','paused','deleting','done','blocked','exhausted','stopped','deleted')) OR
-        (kind='goal'    AND state IN ('open','met','abandoned')) OR
+        (kind='goal'    AND state IN ('open','met','abandoned','not_achieved')) OR
         (kind='fact'    AND state IN ('confirmed','dismissed','origin')) OR
         (kind='finding' AND state IN ('confirmed','dismissed')) OR
         (kind='hint'    AND state IN ('active','consumed')) OR
@@ -187,13 +187,14 @@ BEGIN
           AND (pg_get_constraintdef(oid) NOT LIKE '%superseded%'
             OR pg_get_constraintdef(oid) NOT LIKE '%paused%'
             OR pg_get_constraintdef(oid) NOT LIKE '%deleted%'
-            OR pg_get_constraintdef(oid) NOT LIKE '%deleting%')
+            OR pg_get_constraintdef(oid) NOT LIKE '%deleting%'
+            OR pg_get_constraintdef(oid) NOT LIKE '%not_achieved%')
     ) THEN
         ALTER TABLE exploration_nodes DROP CONSTRAINT ck_node_state;
         ALTER TABLE exploration_nodes ADD CONSTRAINT ck_node_state CHECK (
             (kind='begin'   AND state IN ('open')) OR
             (kind='intent'  AND state IN ('open','running','paused','deleting','done','blocked','exhausted','stopped','deleted')) OR
-            (kind='goal'    AND state IN ('open','met','abandoned')) OR
+            (kind='goal'    AND state IN ('open','met','abandoned','not_achieved')) OR
             (kind='fact'    AND state IN ('confirmed','dismissed','origin')) OR
             (kind='finding' AND state IN ('confirmed','dismissed')) OR
             (kind='hint'    AND state IN ('active','consumed')) OR
@@ -425,7 +426,7 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS egress TEXT NOT NULL DEFAULT '';
 -- Optional planner heartbeat. Zero disables timer-driven planning; edge-triggered
 -- planning remains active. Positive values are normalized by the DB setter.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 0;
--- When true, idle planner rounds dispatch gap intents until scope/domain coverage is complete.
+-- When true, the final goal proof/goal_met requires full scope/domain coverage.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_required BOOLEAN NOT NULL DEFAULT false;
 -- Truthful task lifecycle bookkeeping. run_token fences late writers from old runs.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
@@ -451,6 +452,13 @@ BEGIN
 END $$;
 CREATE INDEX IF NOT EXISTS idx_tasks_alive  ON tasks(created_at DESC) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)          WHERE deleted_at IS NULL;
+-- Evidence-gated completion contract. Legacy/pentest tasks keep unlimited
+-- planner rounds; proof tasks use explicit round budgets and deliverable manifests.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS task_mode TEXT NOT NULL DEFAULT 'pentest';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS max_planner_rounds INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS planner_rounds_used INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS completion_id TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS completion_result TEXT;
 DROP TRIGGER IF EXISTS trg_tasks_upd ON tasks;
 CREATE TRIGGER trg_tasks_upd BEFORE UPDATE ON tasks
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1182,6 +1190,207 @@ CREATE INDEX IF NOT EXISTS idx_task_intercept_rules_task ON task_intercept_rules
 DROP TRIGGER IF EXISTS trg_task_intercept_rules_upd ON task_intercept_rules;
 CREATE TRIGGER trg_task_intercept_rules_upd BEFORE UPDATE ON task_intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS task_constraints (
+    id             BIGSERIAL PRIMARY KEY,
+    exploration_id BIGINT NOT NULL REFERENCES explorations(id) ON DELETE CASCADE,
+    kind           TEXT NOT NULL CHECK (kind IN ('allow','deny')),
+    text           TEXT NOT NULL,
+    origin         TEXT NOT NULL DEFAULT 'system',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_task_constraints_exp ON task_constraints(exploration_id, id);
+DROP TRIGGER IF EXISTS trg_task_constraints_upd ON task_constraints;
+CREATE TRIGGER trg_task_constraints_upd BEFORE UPDATE ON task_constraints
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- =====================================================================
+-- S2. Evidence-gated goal conclusions, proof budgets, deliverables, completion
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS task_goal_conclusions (
+    id                BIGSERIAL PRIMARY KEY,
+    task_id           BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    exploration_id    BIGINT NOT NULL REFERENCES explorations(id) ON DELETE CASCADE,
+    -- No FK to exploration_nodes: conclusion/evidence rows intentionally do not
+    -- block engagement TRUNCATE of exploration_nodes; task delete cascades them.
+    goal_node_id      BIGINT NOT NULL,
+    outcome           TEXT NOT NULL CHECK (outcome IN ('achieved','not_achieved')),
+    reason            TEXT NOT NULL DEFAULT '',
+    state             TEXT NOT NULL DEFAULT 'proposed' CHECK (state IN ('proposed','approved','rejected')),
+    proposer          TEXT NOT NULL DEFAULT '',
+    reviewer          TEXT NOT NULL DEFAULT '',
+    review_note       TEXT NOT NULL DEFAULT '',
+    evidence_snapshot JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    reviewed_at       TIMESTAMPTZ
+);
+-- At most one active (proposed or approved) conclusion per goal. Rejected rows
+-- remain as history and allow a later proposal.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_goal_conclusions_active
+    ON task_goal_conclusions(goal_node_id) WHERE state IN ('proposed','approved');
+CREATE INDEX IF NOT EXISTS idx_task_goal_conclusions_task ON task_goal_conclusions(task_id, goal_node_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_task_goal_conclusions_goal ON task_goal_conclusions(goal_node_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS task_goal_conclusion_evidence (
+    conclusion_id    BIGINT NOT NULL REFERENCES task_goal_conclusions(id) ON DELETE CASCADE,
+    evidence_node_id BIGINT NOT NULL,
+    content_version  INT NOT NULL DEFAULT 0,
+    payload_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+    PRIMARY KEY (conclusion_id, evidence_node_id)
+);
+CREATE INDEX IF NOT EXISTS idx_task_goal_conclusion_evidence_node ON task_goal_conclusion_evidence(evidence_node_id);
+
+CREATE TABLE IF NOT EXISTS task_deliverables (
+    id                  BIGSERIAL PRIMARY KEY,
+    task_id             BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    producing_intent_id BIGINT NOT NULL,
+    source_path         TEXT NOT NULL,
+    size                BIGINT NOT NULL DEFAULT 0,
+    sha256              TEXT NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+    declared_by         TEXT NOT NULL DEFAULT '',
+    declared_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    verification_status TEXT NOT NULL DEFAULT 'unverified'
+                            CHECK (verification_status IN ('unverified','verified','rejected')),
+    verified_sha256     TEXT NOT NULL DEFAULT '',
+    verified_by         TEXT NOT NULL DEFAULT '',
+    verified_at         TIMESTAMPTZ
+);
+ALTER TABLE task_deliverables ADD COLUMN IF NOT EXISTS snapshot_stored_path TEXT;
+ALTER TABLE task_deliverables ADD COLUMN IF NOT EXISTS snapshot_size BIGINT;
+ALTER TABLE task_deliverables ADD COLUMN IF NOT EXISTS snapshot_sha256 TEXT;
+ALTER TABLE task_deliverables ADD COLUMN IF NOT EXISTS snapshot_created_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_task_deliverables_task ON task_deliverables(task_id, id);
+CREATE INDEX IF NOT EXISTS idx_task_deliverables_source ON task_deliverables(task_id, source_path);
+-- Deliverable identity is (task_id, producing_intent_id, source_path): two
+-- intents may legitimately emit the same relative path in their own workspaces.
+-- Drop any legacy or incompatible uniqueness before installing the composite
+-- identity index, then deduplicate pre-existing rows in place (keeping verified
+-- rows first, then the highest id) so the upgrade never fails on duplicate data.
+DO $$
+DECLARE obj_name text;
+BEGIN
+    FOR obj_name IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid='task_deliverables'::regclass AND contype='u'
+          AND (SELECT array_agg(a.attname::text ORDER BY a.attnum)
+               FROM unnest(conkey) AS k(attnum)
+               JOIN pg_attribute a ON a.attrelid=conrelid AND a.attnum=k.attnum)
+              IS DISTINCT FROM ARRAY['task_id','producing_intent_id','source_path']
+    LOOP
+        EXECUTE 'ALTER TABLE task_deliverables DROP CONSTRAINT '||quote_ident(obj_name);
+    END LOOP;
+    FOR obj_name IN
+        SELECT i.relname
+        FROM pg_index ix
+        JOIN pg_class i ON i.oid=ix.indexrelid
+        WHERE ix.indrelid='task_deliverables'::regclass AND NOT ix.indisprimary
+          AND (
+              (ix.indisunique
+               AND (SELECT array_agg(a.attname::text ORDER BY u.ord)
+                    FROM unnest(ix.indkey::smallint[]) WITH ORDINALITY AS u(attnum, ord)
+                    JOIN pg_attribute a ON a.attrelid=ix.indrelid AND a.attnum=u.attnum)
+                   IS DISTINCT FROM ARRAY['task_id','producing_intent_id','source_path'])
+              OR (i.relname = 'uq_task_deliverables_identity' AND NOT ix.indisunique)
+          )
+    LOOP
+        EXECUTE 'DROP INDEX IF EXISTS '||quote_ident(obj_name);
+    END LOOP;
+END $$;
+
+WITH ranked_deliverables AS (
+    SELECT id,
+           row_number() OVER (
+               PARTITION BY task_id, producing_intent_id, source_path
+               ORDER BY CASE verification_status WHEN 'verified' THEN 0 ELSE 1 END,
+                        id DESC
+           ) AS rn
+    FROM task_deliverables
+)
+DELETE FROM task_deliverables d
+USING ranked_deliverables r
+WHERE d.id = r.id AND r.rn > 1;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_deliverables_identity
+    ON task_deliverables(task_id, producing_intent_id, source_path);
+
+CREATE TABLE IF NOT EXISTS task_completions (
+    id         TEXT PRIMARY KEY,
+    task_id    BIGINT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+    result     TEXT NOT NULL CHECK (result IN ('achieved','not_achieved','mixed')),
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_task_completions_task ON task_completions(task_id);
+
+CREATE TABLE IF NOT EXISTS task_completion_files (
+    id                  BIGSERIAL PRIMARY KEY,
+    completion_id       TEXT NOT NULL REFERENCES task_completions(id) ON DELETE CASCADE,
+    source_path         TEXT NOT NULL,
+    stored_path         TEXT NOT NULL,
+    size                BIGINT NOT NULL DEFAULT 0,
+    sha256              TEXT NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+    producing_intent_id BIGINT NOT NULL DEFAULT 0,
+    verification_status TEXT NOT NULL DEFAULT 'unverified'
+                            CHECK (verification_status IN ('unverified','verified','rejected')),
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Manifest files are keyed by producing intent + source path as well. Drop any
+-- legacy (completion_id, source_path) uniqueness before installing the composite
+-- identity index.
+DO $$
+DECLARE obj_name text;
+BEGIN
+    FOR obj_name IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid='task_completion_files'::regclass AND contype='u'
+          AND (SELECT array_agg(a.attname::text ORDER BY a.attnum)
+               FROM unnest(conkey) AS k(attnum)
+               JOIN pg_attribute a ON a.attrelid=conrelid AND a.attnum=k.attnum) = ARRAY['completion_id','source_path']
+    LOOP
+        EXECUTE 'ALTER TABLE task_completion_files DROP CONSTRAINT '||quote_ident(obj_name);
+    END LOOP;
+    FOR obj_name IN
+        SELECT i.relname
+        FROM pg_index ix
+        JOIN pg_class i ON i.oid=ix.indexrelid
+        WHERE ix.indrelid='task_completion_files'::regclass AND ix.indisunique AND NOT ix.indisprimary
+          AND (SELECT array_agg(a.attname::text ORDER BY u.ord)
+               FROM unnest(ix.indkey::smallint[]) WITH ORDINALITY AS u(attnum, ord)
+               JOIN pg_attribute a ON a.attrelid=ix.indrelid AND a.attnum=u.attnum) = ARRAY['completion_id','source_path']
+    LOOP
+        EXECUTE 'DROP INDEX IF EXISTS '||quote_ident(obj_name);
+    END LOOP;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_completion_files_identity
+    ON task_completion_files(completion_id, producing_intent_id, source_path);
+CREATE INDEX IF NOT EXISTS idx_task_completion_files_completion ON task_completion_files(completion_id, id);
+
+-- Completion rows are immutable once written. Deletion is permitted only as an
+-- ON DELETE CASCADE consequence (the parent task/header row no longer exists),
+-- so task deletion/reset still works while direct DELETE is rejected.
+CREATE OR REPLACE FUNCTION reject_completion_row_mutation() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        IF TG_TABLE_NAME = 'task_completions' THEN
+            IF NOT EXISTS (SELECT 1 FROM tasks WHERE id = OLD.task_id) THEN
+                RETURN OLD;
+            END IF;
+        ELSIF TG_TABLE_NAME = 'task_completion_files' THEN
+            IF NOT EXISTS (SELECT 1 FROM task_completions WHERE id = OLD.completion_id) THEN
+                RETURN OLD;
+            END IF;
+        END IF;
+    END IF;
+    RAISE EXCEPTION 'immutable completion % cannot be %', TG_TABLE_NAME, TG_OP;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_task_completions_immutable ON task_completions;
+CREATE TRIGGER trg_task_completions_immutable BEFORE UPDATE OR DELETE ON task_completions
+    FOR EACH ROW EXECUTE FUNCTION reject_completion_row_mutation();
+DROP TRIGGER IF EXISTS trg_task_completion_files_immutable ON task_completion_files;
+CREATE TRIGGER trg_task_completion_files_immutable BEFORE UPDATE OR DELETE ON task_completion_files
+    FOR EACH ROW EXECUTE FUNCTION reject_completion_row_mutation();
 
 -- =====================================================================
 -- T. Append-only behavior timeline
