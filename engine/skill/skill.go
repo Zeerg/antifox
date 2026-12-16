@@ -101,8 +101,8 @@ func (r *Registry) Tool() tool.CoreTool {
 	avail := r.listing()
 	return tool.Build(tool.Spec{
 		Name:        "Skill",
-		Description: "Invokes a named skill — a reusable procedure — and returns its step-by-step instructions for you to follow. Use a skill when the task matches one of the available skills below.",
-		Prompt:      "Available skills:" + avail,
+		Description: "Invokes a named skill — a reusable procedure — and returns its step-by-step instructions for you to follow. Before substantive work, invoke every skill whose description clearly matches the task; when the task enters a new domain, re-check the available skills and invoke newly relevant ones. Loading a skill is local, read-only guidance — it performs no target action.",
+		Prompt:      "Available skills (invoke every clearly relevant skill before substantive work; re-check when entering a new domain):" + avail,
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
