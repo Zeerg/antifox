@@ -210,9 +210,11 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 		r = r.WithContext(context.WithValue(r.Context(), accessCtxKey, acc))
 		// permission enforcement. Safety valves: unmapped routes pass; admin (full access) is never blocked; the rbac.enforce toggle defaults to true.
 		if s.m.pg.GetBool("rbac.enforce", true) {
-			if perm := permissionForRequest(r.Method, r.URL.Path); perm != "" && !acc.Permissions[perm] {
-				writeErr(w, 403, "insufficient permission: "+perm)
-				return
+			for _, perm := range permissionsForRequest(r.Method, r.URL.Path) {
+				if !acc.Permissions[perm] {
+					writeErr(w, 403, "insufficient permission: "+perm)
+					return
+				}
 			}
 		}
 		h.ServeHTTP(w, r)

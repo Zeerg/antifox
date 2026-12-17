@@ -16,6 +16,7 @@ import type {
   TaskAssetView, SSProject, SSTask, ConvTokenSummary,
   RBACUser, RBACRole, RBACMe, AuditLog, ReportJob, Enrichment, FindingDetailResp, EnrichJob, FindingEvidenceItem,
   ReportSettings, ReportRecord, ReportTemplate,
+  EvidenceBinding, EvidenceRole, FindingRetest, RetestOutcome,
   KnowledgeDoc, KnowledgeHit, KnowledgeConfig, KnowledgeLog,
   UpdateCheck,
 } from "@/lib/types";
@@ -386,6 +387,13 @@ export const api = {
     post<{ ok: boolean; linked: number }>(`/findings/${nodeId}/traffic`, { exchange_ids: exchangeIds }),
   findingTrafficUnlink: (nodeId: string, exchangeId: string) =>
     del<{ ok: boolean }>(`/findings/${nodeId}/traffic/${encodeURIComponent(exchangeId)}`),
+  // ---- immutable evidence snapshots and comparable retests ----
+  findingSnapshots: (nodeId: string) =>
+    get<{ items: EvidenceBinding[]; evidence_version: number; report_evidence_version: number; stale: boolean }>(`/findings/${nodeId}/snapshots`),
+  findingSnapshotBind: (nodeId: string, input: { exchange_id: string; role: EvidenceRole; notes?: string; sort_order?: number }) =>
+    post<{ binding: EvidenceBinding; evidence_version: number }>(`/findings/${nodeId}/snapshots`, input),
+  findingRetest: (nodeId: string, input: { exchange_id: string; outcome: RetestOutcome; notes?: string; sort_order?: number }) =>
+    post<{ retest: FindingRetest; binding: EvidenceBinding; auto_triaged: boolean }>(`/findings/${nodeId}/retest`, input),
   chat: (message: string, task?: string) => post<{ reply: string; mode: string }>(`/chat${tq(task)}`, { message }),
   stopChat: (taskId: string) => post<{ status: string }>(`/tasks/${taskId}/chat/stop`, {}),
   gc: (ttl = 86400) => post<{ removed: number }>(`/gc?ttl=${ttl}`, {}),

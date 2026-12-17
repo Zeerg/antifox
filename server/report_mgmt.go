@@ -232,6 +232,10 @@ func (s *Server) downloadReportByID(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "report does not exist")
 		return
 	}
+	if err := s.validateStoredReportEvidence(rec.EvidenceVersions); err != nil {
+		writeErr(w, 409, err.Error())
+		return
+	}
 	// Resolve the file portably: report .docx always live in <dataDir>/reports, but
 	// rec.Path is the absolute path captured at generation time — stale after a DB
 	// restore onto a host with a different dataDir (e.g. dev /tmp/... → VPS /opt/...).

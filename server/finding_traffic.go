@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 
+	"antifox/db"
 	"antifox/traffic"
 )
 
@@ -29,11 +30,22 @@ func (s *Server) linkFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "malformed request")
 		return
 	}
+	// Linking takes an immutable supporting snapshot first. The finding_traffic link
+	// is kept for traffic navigation; reports read only the snapshot.
+	versions := make([]int64, 0, len(req.ExchangeIDs))
+	for _, exchangeID := range req.ExchangeIDs {
+		binding, err := bindExchangeSnapshot(pg, s.snapshotExchanges(), nodeID, exchangeID, db.EvidenceRoleSupporting, "", 0)
+		if err != nil {
+			writeErr(w, 422, "snapshot link failed: "+err.Error())
+			return
+		}
+		versions = append(versions, binding.Version)
+	}
 	if err := pg.LinkFindingTraffic(nodeID, req.ExchangeIDs, "manual"); err != nil {
 		writeErr(w, 500, "link failed: "+err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "linked": len(req.ExchangeIDs)})
+	writeJSON(w, 200, map[string]any{"ok": true, "linked": len(req.ExchangeIDs), "evidence_versions": versions})
 }
 
 // GET /api/findings/{id}/traffic — list traffic linked to this finding (with metadata; bodies fetched on demand).

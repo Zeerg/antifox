@@ -6,8 +6,10 @@ package db
 // carried as json.RawMessage so this package stays agnostic of the report types.
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -85,9 +87,12 @@ func (d *DB) GetFindingEnrichments(nodeIDs []int64) (map[int64]*FindingEnrichmen
 	return out, nil
 }
 
-// UpsertFindingEnrichment inserts or replaces the enrichment for a finding node.
-func (d *DB) UpsertFindingEnrichment(e *FindingEnrichment) error {
-	_, err := d.Exec(`INSERT INTO finding_enrichment
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func upsertFindingEnrichment(ex sqlExecer, e *FindingEnrichment) error {
+	_, err := ex.Exec(`INSERT INTO finding_enrichment
 		(node_id, name, target, module, severity, status, cvss_score, cvss_vector,
 		 cvss_metrics, description, test_process, risk_analysis, remediation, source, updated_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11::jsonb,$12::jsonb,$13::jsonb,$14, now())
@@ -102,17 +107,53 @@ func (d *DB) UpsertFindingEnrichment(e *FindingEnrichment) error {
 	return err
 }
 
+// UpsertFindingEnrichment inserts or replaces the enrichment for a finding node.
+func (d *DB) UpsertFindingEnrichment(e *FindingEnrichment) error {
+	return upsertFindingEnrichment(d, e)
+}
+
+// UpsertFindingEnrichmentAtEvidenceVersion atomically writes the AI narrative
+// and stamps the exact evidence version it consumed. If evidence changes during
+// generation, neither the content nor the version advances.
+func (d *DB) UpsertFindingEnrichmentAtEvidenceVersion(e *FindingEnrichment, version int64) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return fmt.Errorf("begin enrichment at evidence version: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if err := upsertFindingEnrichment(tx, e); err != nil {
+		return err
+	}
+	if version > 0 {
+		res, err := tx.Exec(`UPDATE findings SET enrichment_evidence_version=$2
+			WHERE node_id=$1 AND evidence_version=$2`, e.NodeID, version)
+		if err != nil {
+			return fmt.Errorf("stamp enrichment evidence version: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return fmt.Errorf("%w: finding node %d changed while enrichment ran", ErrStaleEvidenceReport, e.NodeID)
+		}
+	}
+	return tx.Commit()
+}
+
 // UpdateFindingEnrichmentFields patches the human-editable fields + status of an
 // existing enrichment (used by the edit endpoint). Blank fields PRESERVE the
 // existing value (partial update) so an edit that only changes status doesn't wipe
 // the AI-derived name/target. Creates the row if absent.
 func (d *DB) UpdateFindingEnrichmentFields(nodeID int64, name, target, severity, status string) error {
-	// The ON CONFLICT clause references the raw parameters ($2..$5) — NOT EXCLUDED —
-	// so a blank field genuinely preserves the existing value on update, while a
-	// fresh insert defaults an empty status to "open". (Binding strOr(status,"open")
-	// as EXCLUDED made the status COALESCE dead code, silently resetting a triaged
-	// status back to "open" on a status-omitted partial patch.)
-	_, err := d.Exec(`INSERT INTO finding_enrichment (node_id, name, target, severity, status, source, updated_at)
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin finding enrichment update: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	_, err = tx.ExecContext(ctx, `INSERT INTO finding_enrichment (node_id, name, target, severity, status, source, updated_at)
 		VALUES ($1,$2,$3,$4,COALESCE(NULLIF($5,''),'open'),'manual', now())
 		ON CONFLICT (node_id) DO UPDATE SET
 			name     = COALESCE(NULLIF($2, ''), finding_enrichment.name),
@@ -121,5 +162,16 @@ func (d *DB) UpdateFindingEnrichmentFields(nodeID int64, name, target, severity,
 			status   = COALESCE(NULLIF($5, ''), finding_enrichment.status),
 			source='manual', updated_at=now()`,
 		nodeID, name, target, severity, status)
-	return err
+	if err != nil {
+		return err
+	}
+	// A human edit is an intentional review of the current evidence. Mark the
+	// narrative fresh without allowing AI enrichment to do the same.
+	if _, err := tx.ExecContext(ctx, `UPDATE findings SET enrichment_evidence_version=evidence_version WHERE node_id=$1`, nodeID); err != nil {
+		return fmt.Errorf("mark manual enrichment evidence version: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit finding enrichment update: %w", err)
+	}
+	return nil
 }
