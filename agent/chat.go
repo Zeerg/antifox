@@ -14,6 +14,7 @@ import (
 	"antifox/engine/transcript"
 	"antifox/guard"
 	"antifox/intercept"
+	"antifox/llmrec"
 )
 
 // ChatAgent is the generic, task-independent conversational runner behind the chat
@@ -76,6 +77,7 @@ type chatVars struct{}
 // tool_use / tool_result / text / result), tagged with the agent key as the
 // worker lane.
 func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, emit func(db.Activity)) (string, error) {
+	ctx = llmrec.WithWorker(ctx, agentKey)
 	// gate the global web-search opts by this agent's own flag.
 	ws := c.webSearch
 	if !webSearch {
@@ -144,6 +146,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// re-unlock skill-gated MCPs from prior Skill() calls in the reloaded history so
 	// revealed tools stay callable across the fresh session.
 	seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
+	ctx = intercept.WithReviewContext(ctx, sessionWorkDir, intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: message})
 	// Chat has no task id, but guard/taint state still needs a stable
 	// per-conversation identity. Without this, tool-result taint was a no-op.
 	ctx = intercept.WithTaskContext(ctx, "chat:"+sessionID, agentKey, emit)

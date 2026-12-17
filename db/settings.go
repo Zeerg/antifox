@@ -24,7 +24,7 @@ func (d *DB) GetSetting(key string) (value string, ok bool, err error) {
 func (d *DB) SetSetting(key, value string) error {
 	_, err := d.Exec(`
 INSERT INTO settings(key, value) VALUES ($1, $2)
-ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, key, value)
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP`, key, value)
 	return err
 }
 
@@ -56,4 +56,22 @@ func (d *DB) SetBool(key string, val bool) error {
 		return d.SetSetting(key, "true")
 	}
 	return d.SetSetting(key, "false")
+}
+
+// SetSettings atomically applies several settings, so a failed write cannot
+// leave a half-updated security configuration.
+func (d *DB) SetSettings(values map[string]string) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	for key, value := range values {
+		if _, err := tx.Exec(`
+INSERT INTO settings(key, value) VALUES ($1, $2)
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP`, key, value); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

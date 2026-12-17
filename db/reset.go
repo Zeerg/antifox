@@ -43,7 +43,7 @@ var engagementTruncate = []string{
 	// Engagement-produced security/observability data. These tables have no
 	// foreign keys, so they must be listed explicitly; otherwise old rows
 	// survive a reset and are misattributed when task/finding IDs restart.
-	"security_events", "sec_policy_decisions",
+	"llm_usage", "llm_records", "security_events", "sec_policy_decisions",
 	"sec_lab_results", "sec_regression_gates", "sec_lab_runs",
 }
 
@@ -58,7 +58,8 @@ func (d *DB) EngagementCounts() (map[string]int, error) {
 	out := map[string]int{}
 	for _, t := range []string{
 		"tasks", "findings", "assets", "companies", "conversations", "reports",
-		"security_events", "sec_policy_decisions", "sec_lab_runs",
+		"llm_usage", "llm_records", "security_events", "sec_policy_decisions",
+		"sec_lab_runs",
 	} {
 		var n int
 		if err := d.QueryRow(`SELECT count(*) FROM ` + t).Scan(&n); err != nil {

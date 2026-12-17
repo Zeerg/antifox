@@ -2,6 +2,8 @@ package server
 
 import (
 	"log"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"antifox/agent"
@@ -25,19 +27,42 @@ func newLLMHealthRegistry(pg *db.DB) *llmpool.Registry {
 	if pg == nil {
 		return llmpool.NewRegistry(nil, nil)
 	}
+	var (
+		persistMu sync.Mutex
+		sequence  atomic.Uint64
+		latest    = map[int64]uint64{}
+	)
 	persist := func(id int64, st llmpool.State) {
 		h := db.LLMHealth{ProfileID: id, Fails: st.Fails, Trips: st.Trips, LastError: st.LastError}
 		if !st.OpenUntil.IsZero() {
 			t := st.OpenUntil
 			h.OpenUntil = &t
 		}
+		seq := sequence.Add(1)
 		go func() {
+			persistMu.Lock()
+			defer persistMu.Unlock()
+			if seq < latest[id] {
+				return
+			}
+			latest[id] = seq
 			if err := pg.SaveLLMHealth(h); err != nil {
 				log.Printf("[llmpool] failed to persist breaker state: %v", err)
 			}
 		}()
 	}
-	forget := func(id int64) { go func() { _ = pg.ClearLLMHealth(id) }() }
+	forget := func(id int64) {
+		seq := sequence.Add(1)
+		go func() {
+			persistMu.Lock()
+			defer persistMu.Unlock()
+			if seq < latest[id] {
+				return
+			}
+			latest[id] = seq
+			_ = pg.ClearLLMHealth(id)
+		}()
+	}
 	reg := llmpool.NewRegistry(persist, forget)
 	if rows, err := pg.LoadLLMHealth(); err == nil {
 		for _, h := range rows {
@@ -154,7 +179,7 @@ type LLMPoolMemberStatus struct {
 // the resolved chain order, and each profile's breaker state. Excluded profiles are
 // listed too (flagged) so the user can see why one isn't in line.
 func (s *Server) llmPoolStatus() map[string]any {
-	out := map[string]any{"enabled": false, "chain": []LLMPoolMemberStatus{}}
+	out := map[string]any{"enabled": false, "chain": []LLMPoolMemberStatus{}, "breaker": s.retryPolicy().Breaker}
 	if s.m == nil || s.m.pg == nil {
 		return out
 	}

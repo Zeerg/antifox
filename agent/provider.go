@@ -10,8 +10,6 @@ package agent
 import (
 	"context"
 	"fmt"
-	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -20,7 +18,9 @@ import (
 	"antifox/engine/compaction"
 	"antifox/engine/llm"
 	acperm "antifox/engine/permission"
+	actool "antifox/engine/tool"
 	"antifox/engine/transcript"
+	"antifox/llmrec"
 	"antifox/security/policy"
 )
 
@@ -44,6 +44,13 @@ type Config struct {
 	// "off" = disabled (thinking.type=disabled); "low"/"medium"/"high"/"max" = enabled with that level.
 	// NewProvider derives the provider-specific request fields from it.
 	ReasoningEffort string
+	// MaxRetries bounds request-establishment retries. It uses the SDK semantics:
+	// 0 = default 3, negative = disabled. Quota-exhausted 429s never retry.
+	MaxRetries int
+	// Recorder enables durable usage metering when the application has a DB.
+	// ProfileName attributes this provider's rows; raw capture remains separately gated.
+	Recorder    *llmrec.Recorder
+	ProfileName string
 	// SessionHeaderKey, when non-empty, makes each LLM request carry a custom HTTP
 	// header — header name = this value, header value = the current conversation
 	// session id (read from the request ctx, see transcript.WithSessionID). For
@@ -179,11 +186,12 @@ func (c Config) Provider() string {
 // main agent (which share this provider) are bounded by one shared rate limit.
 func (c Config) NewProvider() (llm.Provider, error) {
 	lc := llm.Config{
-		Format:  c.Format,
-		BaseURL: c.BaseURL,
-		APIKey:  c.APIKey,
-		Model:   c.Model,
-		Proxy:   c.Proxy,
+		Format:     c.Format,
+		BaseURL:    c.BaseURL,
+		APIKey:     c.APIKey,
+		Model:      c.Model,
+		Proxy:      c.Proxy,
+		MaxRetries: c.MaxRetries,
 	}
 	// Derive the provider thinking params from the single UI selector:
 	//   "" → omit both (provider default); "off" → disable; else → enable + effort.
@@ -199,59 +207,26 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	if c.RatePerSecond > 0 || c.RatePerMinute > 0 {
 		lc.RateLimit = &llm.RateLimit{PerSecond: c.RatePerSecond, PerMinute: c.RatePerMinute}
 	}
-	// Custom session header: supply our own HTTP client (with proxy + session-header
-	// RoundTripper); the engine then skips building a client from lc.Proxy, so the
-	// proxy must be applied by this client itself.
-	if hk := strings.TrimSpace(c.SessionHeaderKey); hk != "" {
-		client, err := sessionHeaderClient(c.Proxy, hk)
-		if err != nil {
-			return nil, err
-		}
-		lc.HTTPClient = client
+	// Always install the observability/quota transport. It also owns proxy and
+	// optional session-header behavior, matching the engine's default client.
+	client, err := providerHTTPClient(c.Proxy, c.SessionHeaderKey)
+	if err != nil {
+		return nil, err
 	}
-	return llm.NewProvider(lc)
-}
-
-// sessionHeaderTransport sets a custom HTTP header (name=key) on every request, value =
-// the session id carried on the request context (transcript.SessionIDFrom). Skipped when
-// no session id is present, so non-agent calls aren't tagged.
-type sessionHeaderTransport struct {
-	base http.RoundTripper
-	key  string
-}
-
-func (t sessionHeaderTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if sid := transcript.SessionIDFrom(req.Context()); sid != "" {
-		req = req.Clone(req.Context())
-		req.Header.Set(t.key, sid)
+	lc.HTTPClient = client
+	prov, err := llm.NewProvider(lc)
+	if err != nil {
+		return nil, err
 	}
-	return t.base.RoundTrip(req)
-}
-
-// sessionHeaderClient builds an http.Client that applies the proxy (same scheme support
-// as the engine default: http/https/socks5, else *_PROXY env) and wraps it so every
-// request carries the session-id header.
-func sessionHeaderClient(proxy, headerKey string) (*http.Client, error) {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if p := strings.TrimSpace(proxy); p != "" {
-		u, err := url.Parse(p)
-		if err != nil {
-			return nil, fmt.Errorf("invalid LLM proxy %q: %w", proxy, err)
-		}
-		switch u.Scheme {
-		case "http", "https", "socks5":
-		default:
-			return nil, fmt.Errorf("unsupported proxy scheme %q (use http, https or socks5)", u.Scheme)
-		}
-		tr.Proxy = http.ProxyURL(u)
-	} else {
-		tr.Proxy = http.ProxyFromEnvironment
-	}
-	return &http.Client{Transport: sessionHeaderTransport{base: tr, key: strings.TrimSpace(headerKey)}}, nil
+	return c.Recorder.Wrap(prov, llmrec.WrapOptions{
+		Model: c.Model, ProfileName: c.ProfileName, Secrets: []string{c.APIKey},
+	}), nil
 }
 
 // TestConnection makes a minimal real completion to verify the provider/model/
-// endpoint/key actually work. Returns the round-trip latency.
+// endpoint/key actually work. Reasoning models need enough output budget to finish
+// their hidden reasoning and still emit visible text; a successful HTTP exchange
+// with no visible reply is a configuration failure, not a passing test.
 func TestConnection(ctx context.Context, c Config) (time.Duration, error) {
 	prov, err := c.NewProvider()
 	if err != nil {
@@ -259,13 +234,28 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	// The one-shot helper otherwise creates its session internally. Supplying the
+	// id both in the context and in Options keeps custom session-header gateways
+	// on the same path as real runs.
+	sessionID := "conntest-" + transcript.NewSessionID()
+	ctx = transcript.WithSessionID(ctx, sessionID)
 	start := time.Now()
-	_, err = agentcore.Run(ctx, agentcore.Options{
-		Provider:       prov,
-		SystemPrompt:   []string{"You are a connectivity test. Reply with only OK, nothing else."},
-		PermissionMode: acperm.ModeBypass,
-		MaxTurns:       1,
-		MaxTokens:      32,
+	reply, err := agentcore.Run(ctx, agentcore.Options{
+		Provider:               prov,
+		SystemPrompt:           []string{"You are a connectivity test. Reply with only OK, without reasoning or explanation."},
+		PermissionMode:         acperm.ModeBypass,
+		Tools:                  []actool.CoreTool{},
+		DisableBackgroundTasks: true,
+		MaxTurns:               1,
+		MaxTokens:              8192,
+		SessionID:              sessionID,
 	}, "ping")
-	return time.Since(start), err
+	latency := time.Since(start)
+	if err != nil {
+		return latency, err
+	}
+	if strings.TrimSpace(reply) == "" {
+		return latency, fmt.Errorf("connection succeeded but the model returned no visible reply text; check reasoning-mode and gateway response compatibility")
+	}
+	return latency, nil
 }

@@ -3,8 +3,8 @@
 import * as React from "react";
 
 import { Loader2Icon, PlugZapIcon, PlusIcon, RotateCcwIcon, SaveIcon, StarIcon, Trash2Icon } from "lucide-react";
-import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -25,7 +25,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
-import type { LLMProfile, LLMPoolStatus } from "@/lib/types";
+import type { LLMPoolStatus, LLMProfile, LocalGateway } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 // thinking-strength levels (only in effect while the toggle is on).
@@ -64,6 +64,9 @@ function NewProfileDialog({ onCreated }: { onCreated: (id: string) => void }) {
   const [cw, setCw] = React.useState("0");
   const [thinkMode, setThinkMode] = React.useState<ThinkMode>("none");
   const [effort, setEffort] = React.useState("high");
+  const [gateways, setGateways] = React.useState<LocalGateway[]>([]);
+  const [gatewayID, setGatewayID] = React.useState("");
+  const [detecting, setDetecting] = React.useState(false);
 
   function reset() {
     setName("");
@@ -78,6 +81,28 @@ function NewProfileDialog({ onCreated }: { onCreated: (id: string) => void }) {
     setCw("0");
     setThinkMode("none");
     setEffort("high");
+    setGatewayID("");
+  }
+
+  async function detectGateways() {
+    setDetecting(true);
+    try {
+      setGateways(await api.llmGateways());
+    } catch (e) {
+      toast.error(t("llm.gateways.detectFailed", { msg: (e as Error).message }));
+    } finally {
+      setDetecting(false);
+    }
+  }
+
+  function applyGateway(id: string) {
+    setGatewayID(id);
+    const gateway = gateways.find((item) => item.id === id);
+    if (!gateway) return;
+    setName(gateway.name);
+    setFormat(gateway.format);
+    setBaseUrl(gateway.base_url);
+    setModel(gateway.model_hint ?? "");
   }
 
   async function create() {
@@ -127,6 +152,33 @@ function NewProfileDialog({ onCreated }: { onCreated: (id: string) => void }) {
           <DialogDescription>{t("llm.newProfileDesc")}</DialogDescription>
         </DialogHeader>
         <div className="grid gap-4 py-2">
+          <div className="grid gap-2 rounded-lg border p-3">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <Label>{t("llm.gateways.title")}</Label>
+                <p className="text-muted-foreground text-xs">{t("llm.gateways.description")}</p>
+              </div>
+              <Button type="button" size="sm" variant="outline" disabled={detecting} onClick={detectGateways}>
+                {detecting ? <Loader2Icon className="animate-spin" /> : <PlugZapIcon />}
+                {t("llm.gateways.detect")}
+              </Button>
+            </div>
+            {gateways.length > 0 && (
+              <Select value={gatewayID} onValueChange={applyGateway}>
+                <SelectTrigger>
+                  <SelectValue placeholder={t("llm.gateways.select")} />
+                </SelectTrigger>
+                <SelectContent>
+                  {gateways.map((gateway) => (
+                    <SelectItem key={gateway.id} value={gateway.id}>
+                      {gateway.name} · {gateway.detected ? t("llm.gateways.detected") : t("llm.gateways.notDetected")}
+                      {gateway.detected && gateway.model_count != null ? ` · ${gateway.model_count}` : ""}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+          </div>
           <div className="grid gap-2">
             <Label htmlFor="np-name">{t("common.name")}</Label>
             <Input
@@ -531,9 +583,7 @@ export default function LLMPage() {
                       {t(`llm.pool.state_${m.state}`)}
                     </Badge>
                     {m.state === "tripped" && (
-                      <span className="text-xs text-red-500">
-                        {t("llm.pool.cooldown", { s: m.cooldown_secs })}
-                      </span>
+                      <span className="text-xs text-red-500">{t("llm.pool.cooldown", { s: m.cooldown_secs })}</span>
                     )}
                     <div className="ml-auto flex items-center gap-3">
                       {!m.active && (
@@ -549,7 +599,10 @@ export default function LLMPage() {
                       )}
                       <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
                         {t("llm.pool.exclude")}
-                        <Switch checked={m.excluded} onCheckedChange={(v) => setProfilePool(m.profile_id, m.priority, v)} />
+                        <Switch
+                          checked={m.excluded}
+                          onCheckedChange={(v) => setProfilePool(m.profile_id, m.priority, v)}
+                        />
                       </label>
                       {m.state !== "ok" && (
                         <Button
@@ -563,10 +616,7 @@ export default function LLMPage() {
                       )}
                     </div>
                     {m.last_error && m.state !== "ok" && (
-                      <span
-                        className="w-full truncate text-[11px] text-muted-foreground"
-                        title={m.last_error}
-                      >
+                      <span className="w-full truncate text-[11px] text-muted-foreground" title={m.last_error}>
                         {m.last_error}
                       </span>
                     )}
@@ -588,12 +638,15 @@ export default function LLMPage() {
                 <div key={r.role} className="flex items-center gap-3">
                   <span className="w-24 shrink-0 text-sm font-medium">{t(`llm.roles.role_${r.role}`)}</span>
                   <Select value={r.profile_id} onValueChange={(v) => setRole(r.role, v)}>
-                    <SelectTrigger className="h-8 flex-1"><SelectValue /></SelectTrigger>
+                    <SelectTrigger className="h-8 flex-1">
+                      <SelectValue />
+                    </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="0">{t("llm.roles.followActive")}</SelectItem>
                       {profiles.map((p) => (
                         <SelectItem key={p.id} value={p.id}>
-                          {p.name}{p.is_default ? " ★" : ""}
+                          {p.name}
+                          {p.is_default ? " ★" : ""}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -620,9 +673,7 @@ export default function LLMPage() {
                   t("llm.formatConfig")
                 )}
               </CardTitle>
-              <CardDescription>
-                {selected ? t("llm.editDescSelected") : t("llm.editDescEmpty")}
-              </CardDescription>
+              <CardDescription>{selected ? t("llm.editDescSelected") : t("llm.editDescEmpty")}</CardDescription>
             </CardHeader>
             {selected ? (
               <CardContent className="grid gap-4">

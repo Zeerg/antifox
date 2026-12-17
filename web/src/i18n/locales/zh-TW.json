@@ -991,6 +991,15 @@
     "new": "新建",
     "newProfile": "新建 Profile",
     "newProfileDesc": "新建後不會自動啟用，請在列表中「設為啟用」以啟用。",
+    "gateways": {
+      "title": "本機閘道預設",
+      "description": "僅探測已知的本機迴路端點，不會傳送 API 金鑰。",
+      "detect": "偵測",
+      "detectFailed": "閘道偵測失敗：{{msg}}",
+      "select": "選擇一個閘道以預先填入此 Profile",
+      "detected": "已偵測到",
+      "notDetected": "未偵測到"
+    },
     "namePlaceholder": "例如：OpenAI 生產",
     "profileNamePlaceholder": "Profile 名稱",
     "format": "格式",
@@ -1295,6 +1304,7 @@
         "knowledge": "任務級知識文件",
         "traffic": "已錄製的流量",
         "agentFiles": "資料目錄中的 Agent 會話轉錄、工作 agent 長期記憶及其他 Agent 工作檔案",
+        "llmUsage": "LLM 用量與原始擷取",
         "policyDecisions": "執行期政策決策記錄",
         "labRuns": "安全實驗室驗證記錄",
         "securityEvents": "安全行為遙測"

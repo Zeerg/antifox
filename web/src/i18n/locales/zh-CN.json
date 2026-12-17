@@ -991,6 +991,15 @@
     "new": "新建",
     "newProfile": "新建 Profile",
     "newProfileDesc": "新建后不会自动激活，请在列表中「设为激活」以启用。",
+    "gateways": {
+      "title": "本地网关预设",
+      "description": "仅探测已知的本机回环端点，不会发送 API 密钥。",
+      "detect": "检测",
+      "detectFailed": "网关检测失败：{{msg}}",
+      "select": "选择一个网关以预填此 Profile",
+      "detected": "已检测到",
+      "notDetected": "未检测到"
+    },
     "namePlaceholder": "例如：OpenAI 生产",
     "profileNamePlaceholder": "Profile 名称",
     "format": "格式",
@@ -1295,6 +1304,7 @@
         "knowledge": "任务级知识文档",
         "traffic": "已录制的流量",
         "agentFiles": "数据目录中的 Agent 会话转录、工作 agent 长期记忆及其他 Agent 工作文件",
+        "llmUsage": "LLM 用量与原始捕获",
         "policyDecisions": "运行时策略决策记录",
         "labRuns": "安全实验室验证记录",
         "securityEvents": "安全行为遥测"

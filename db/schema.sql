@@ -246,6 +246,57 @@ CREATE TABLE IF NOT EXISTS llm_profile_health (
     last_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Always-on per-provider-call metering. Unlike llm_records, this ledger never
+-- stores prompts or responses and is not subject to debug-trace retention.
+CREATE TABLE IF NOT EXISTS llm_usage (
+    id             BIGSERIAL PRIMARY KEY,
+    ts             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    task_id        TEXT,
+    exploration_id BIGINT,
+    worker         TEXT,
+    model          TEXT,
+    profile_name   TEXT,
+    latency_ms     BIGINT NOT NULL DEFAULT 0,
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    input_tokens   INTEGER NOT NULL DEFAULT 0,
+    output_tokens  INTEGER NOT NULL DEFAULT 0,
+    cache_read     INTEGER NOT NULL DEFAULT 0,
+    cache_write    INTEGER NOT NULL DEFAULT 0,
+    status         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_task ON llm_usage(task_id, id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_profile ON llm_usage(profile_name, id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_exp ON llm_usage(exploration_id, id);
+
+-- Opt-in raw wire traces. llmrec caps bodies and InsertLLMRecord enforces the
+-- configured row retention limit, including error and retry attempts.
+CREATE TABLE IF NOT EXISTS llm_records (
+    id             BIGSERIAL PRIMARY KEY,
+    ts             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    session_id     TEXT,
+    task_id        TEXT,
+    exploration_id BIGINT,
+    worker         TEXT,
+    model          TEXT,
+    profile_name   TEXT,
+    latency_ms     BIGINT NOT NULL DEFAULT 0,
+    attempt_count  INTEGER NOT NULL DEFAULT 0,
+    http_attempts  TEXT NOT NULL DEFAULT '[]',
+    input_tokens   INTEGER NOT NULL DEFAULT 0,
+    output_tokens  INTEGER NOT NULL DEFAULT 0,
+    cache_read     INTEGER NOT NULL DEFAULT 0,
+    cache_write    INTEGER NOT NULL DEFAULT 0,
+    status         TEXT NOT NULL,
+    error          TEXT,
+    request_body   TEXT NOT NULL DEFAULT '',
+    response_body  TEXT NOT NULL DEFAULT '',
+    raw_request    TEXT NOT NULL DEFAULT '',
+    raw_response   TEXT NOT NULL DEFAULT '',
+    truncated      BOOLEAN NOT NULL DEFAULT false
+);
+CREATE INDEX IF NOT EXISTS idx_llm_records_task ON llm_records(task_id, id);
+CREATE INDEX IF NOT EXISTS idx_llm_records_profile ON llm_records(profile_name, id);
+
 -- =====================================================================
 -- D. task layer
 -- =====================================================================
@@ -528,9 +579,12 @@ CREATE TABLE IF NOT EXISTS intercept_rules (
     timeout_enabled BOOLEAN NOT NULL DEFAULT true,
     timeout_seconds INTEGER NOT NULL DEFAULT 60,
     timeout_action  TEXT    NOT NULL DEFAULT 'deny',
+    -- NULL = no expiry. Expired rows remain editable but stop matching immediately.
+    expires_at      TIMESTAMPTZ,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE intercept_rules ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 DROP TRIGGER IF EXISTS trg_intercept_rules_upd ON intercept_rules;
 CREATE TRIGGER trg_intercept_rules_upd BEFORE UPDATE ON intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -548,6 +602,9 @@ CREATE TABLE IF NOT EXISTS intercept_pending (
     decided_at      TIMESTAMPTZ,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decision_source TEXT NOT NULL DEFAULT 'rule';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS audit JSONB;
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_status ON intercept_pending(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_task   ON intercept_pending(task_id, created_at DESC);
 

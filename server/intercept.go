@@ -1,18 +1,72 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
+	"time"
 
 	"antifox/db"
+	"antifox/engine/llm"
 	"antifox/guard"
+	"antifox/intercept"
+	"antifox/llmrec"
+	"antifox/security/audit"
 )
 
 // chatGuard returns a guard wired with the manager's interceptor, used for chat
 // conversations. Called once per applyLLM so a new LLM config always gets a fresh guard.
 func (s *Server) chatGuard() *guard.Guard {
 	return s.m.newGuard(s.m.interceptor)
+}
+
+const judgeWorkerLane = "judge"
+
+// wireInterceptReviewer resolves the configured profile for every review and
+// records usage in a dedicated judge lane. It never runs inside the finding or
+// approval write paths.
+func (s *Server) wireInterceptReviewer() {
+	s.m.interceptor.SetReviewer(func(ctx context.Context, profileID int64, prompt string, input intercept.ReviewInput) (intercept.Decision, error) {
+		if profileID == 0 {
+			if profile, err := s.m.pg.ActiveProfile(); err == nil && profile != nil {
+				profileID = profile.ID
+			}
+		}
+		if profileID == 0 {
+			return intercept.Decision{}, errors.New("no usable judge model is configured")
+		}
+		provider, _, ok := s.providerForProfile(profileID)
+		if !ok {
+			return intercept.Decision{ProfileID: profileID}, fmt.Errorf("judge model profile %d is unavailable", profileID)
+		}
+		ctx = llmrec.WithWorker(ctx, judgeWorkerLane)
+		if taskID, _ := intercept.TaskInfo(ctx); taskID != "" {
+			ctx = llmrec.WithTaskID(ctx, taskID)
+		}
+		raw, err := json.Marshal(input)
+		if err != nil {
+			return intercept.Decision{ProfileID: profileID}, fmt.Errorf("encode judge input: %w", err)
+		}
+		temperature := 0.0
+		message, _, _, err := provider.Complete(ctx, llm.CompletionRequest{
+			System:      []string{prompt},
+			Messages:    []llm.Message{llm.UserText(string(raw))},
+			MaxTokens:   1024,
+			Temperature: &temperature,
+			Thinking:    "disabled",
+		})
+		if err != nil {
+			return intercept.Decision{ProfileID: profileID}, err
+		}
+		verdict := intercept.ParseVerdict(message.Text())
+		if verdict.Action == "" {
+			return intercept.Decision{ProfileID: profileID}, errors.New("judge response did not satisfy the strict verdict contract")
+		}
+		return intercept.Decision{Action: verdict.Action, Message: verdict.Reason, ProfileID: profileID}, nil
+	})
 }
 
 // --- intercept rule CRUD ---
@@ -69,7 +123,7 @@ func (s *Server) interceptCreateRule(w http.ResponseWriter, r *http.Request) {
 		writeGateRejection(w, gate)
 		return
 	}
-	rule, err := pg.CreateInterceptRule(req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
+	rule, err := pg.CreateInterceptRule(req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction, req.ExpiresAt)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -115,7 +169,7 @@ func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
 		writeGateRejection(w, gate)
 		return
 	}
-	rule, err := pg.UpdateInterceptRule(id, req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
+	rule, err := pg.UpdateInterceptRule(id, req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction, req.ExpiresAt)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -231,7 +285,7 @@ func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad pending id")
 		return
 	}
-	p, err := pg.GetInterceptPending(id)
+	p, err := pg.GetInterceptDetail(id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -298,10 +352,45 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.m.interceptor.Decide(id, req.Decision == "allowed"); err != nil {
+		if errors.Is(err, intercept.ErrAlreadyDecided) {
+			writeErr(w, 409, err.Error())
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}
+	if rec := s.auditFor(); rec != nil {
+		severity := audit.SeverityLow
+		if req.Decision == "denied" {
+			severity = audit.SeverityMedium
+		}
+		rec.Emit(r.Context(), &audit.Event{
+			Agent: "console", Type: audit.TypePolicyVerdict, Severity: severity,
+			Attributes: map[string]any{
+				"source": "intercept_approval", "pending_id": id, "decision": req.Decision,
+				"actor": auditActor(r),
+			},
+		})
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathInt(r, "id")
+	if !ok {
+		writeErr(w, 400, "bad pending id")
+		return
+	}
+	execution, err := s.m.pg.GetInterceptExecution(id)
+	if err != nil {
+		if errors.Is(err, db.ErrInterceptExecutionUnavailable) || errors.Is(err, db.ErrInterceptSessionDeleted) {
+			writeErr(w, 404, err.Error())
+			return
+		}
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, execution)
 }
 
 // --- tool-config (global tool interception scope) ---
@@ -353,24 +442,25 @@ func (s *Server) interceptSetToolConfig(w http.ResponseWriter, r *http.Request) 
 // --- helpers ---
 
 type interceptRuleReq struct {
-	Name           string `json:"name"`
-	Enabled        bool   `json:"enabled"`
-	Priority       int    `json:"priority"`
-	MatchTarget    string `json:"match_target"`
-	MatchType      string `json:"match_type"`
-	Pattern        string `json:"pattern"`
-	Action         string `json:"action"`
-	Message        string `json:"message"`
-	TimeoutEnabled bool   `json:"timeout_enabled"`
-	TimeoutSeconds int    `json:"timeout_seconds"`
-	TimeoutAction  string `json:"timeout_action"`
+	Name           string     `json:"name"`
+	Enabled        bool       `json:"enabled"`
+	Priority       int        `json:"priority"`
+	MatchTarget    string     `json:"match_target"`
+	MatchType      string     `json:"match_type"`
+	Pattern        string     `json:"pattern"`
+	Action         string     `json:"action"`
+	Message        string     `json:"message"`
+	TimeoutEnabled bool       `json:"timeout_enabled"`
+	TimeoutSeconds int        `json:"timeout_seconds"`
+	TimeoutAction  string     `json:"timeout_action"`
+	ExpiresAt      *time.Time `json:"expires_at"`
 }
 
 func (req interceptRuleReq) rule(id int64) db.InterceptRule {
 	return db.InterceptRule{ID: id, Name: req.Name, Enabled: req.Enabled, Priority: req.Priority,
 		MatchTarget: req.MatchTarget, MatchType: req.MatchType, Pattern: req.Pattern, Action: req.Action,
 		Message: req.Message, TimeoutEnabled: req.TimeoutEnabled, TimeoutSeconds: req.TimeoutSeconds,
-		TimeoutAction: req.TimeoutAction}
+		TimeoutAction: req.TimeoutAction, ExpiresAt: req.ExpiresAt}
 }
 
 func validateInterceptRuleReq(req interceptRuleReq) error {
@@ -399,6 +489,9 @@ func validateInterceptRuleReq(req interceptRuleReq) error {
 		if _, err := regexp.Compile(req.Pattern); err != nil {
 			return fmt.Errorf("pattern is not a valid regex: %w", err)
 		}
+	}
+	if req.Action == "ask" && req.TimeoutEnabled && req.TimeoutAction != "deny" {
+		return fmt.Errorf("approval timeout action must be deny; allowing on timeout bypasses human review")
 	}
 	return nil
 }

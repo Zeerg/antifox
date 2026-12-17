@@ -30,6 +30,18 @@ func isAdmin(r *http.Request) bool {
 	return false
 }
 
+// adminOnly protects endpoints that expose raw prompts, credentials, or other
+// platform-wide sensitive material.
+func (s *Server) adminOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !isAdmin(r) {
+			writeErr(w, http.StatusForbidden, "admin role required")
+			return
+		}
+		next(w, r)
+	}
+}
+
 // hostExecToolKind reports whether a custom-tool kind executes commands/scripts on the host.
 func hostExecToolKind(kind string) bool {
 	switch kind {

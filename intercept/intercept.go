@@ -14,14 +14,17 @@ package intercept
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"antifox/db"
+	"antifox/engine/toolidentity"
 )
 
 // ctxKey is the unexported context key type to avoid collisions.
@@ -118,6 +121,10 @@ func (p *pendingManager) remove(id int64) {
 	p.mu.Unlock()
 }
 
+// Reviewer runs the LLM fallback judge for one tool call. The server injects
+// this callback so this package does not depend on a provider implementation.
+type Reviewer func(ctx context.Context, profileID int64, prompt string, input ReviewInput) (Decision, error)
+
 // Interceptor loads intercept rules from the database and evaluates them on
 // tool calls. It is safe for concurrent use.
 type Interceptor struct {
@@ -126,6 +133,14 @@ type Interceptor struct {
 	cached       []compiledRule  // sorted by priority DESC; nil means not loaded yet
 	enabledTools map[string]bool // nil means not loaded yet
 	pending      *pendingManager
+	reviewer     Reviewer
+}
+
+// SetReviewer installs or removes the fallback judge callback.
+func (i *Interceptor) SetReviewer(r Reviewer) {
+	i.mu.Lock()
+	i.reviewer = r
+	i.mu.Unlock()
 }
 
 // defaultEnabledTools is the hard-coded set of tools that enter the intercept
@@ -156,7 +171,7 @@ func NewSnapshot(rules []db.InterceptRule, enabledTools []string) *Interceptor {
 		return ordered[a].Priority > ordered[b].Priority
 	})
 	for _, rule := range ordered {
-		if !rule.Enabled {
+		if !rule.Enabled || rule.ExpiresAt != nil && !rule.ExpiresAt.After(time.Now()) {
 			continue
 		}
 		compiled := compiledRule{InterceptRule: rule}
@@ -199,7 +214,10 @@ func (i *Interceptor) loadLocked() error {
 		if r.MatchType == "regex" {
 			re, err := regexp.Compile(r.Pattern)
 			if err != nil {
-				continue // skip rules with bad regex rather than crashing
+				// A broken rule must not silently remove a protection. Surface
+				// the error so Match/IsToolEnabled fail toward human review.
+				i.cached = nil
+				return fmt.Errorf("invalid intercept regex %q: %w", r.Pattern, err)
 			}
 			cr.re = re
 		}
@@ -208,7 +226,11 @@ func (i *Interceptor) loadLocked() error {
 	i.cached = out
 
 	// Load enabled-tools set from settings, falling back to hard-coded defaults.
-	val, ok, _ := i.db.GetSetting("intercept_enabled_tools")
+	val, ok, err := i.db.GetSetting("intercept_enabled_tools")
+	if err != nil {
+		i.enabledTools = nil
+		return fmt.Errorf("read intercept tool scope: %w", err)
+	}
 	if !ok {
 		m := make(map[string]bool, len(defaultEnabledTools))
 		for _, n := range defaultEnabledTools {
@@ -217,15 +239,15 @@ func (i *Interceptor) loadLocked() error {
 		i.enabledTools = m
 	} else {
 		var names []string
-		if json.Unmarshal([]byte(val), &names) != nil {
-			i.enabledTools = map[string]bool{}
-		} else {
-			m := make(map[string]bool, len(names))
-			for _, n := range names {
-				m[n] = true
-			}
-			i.enabledTools = m
+		if err := json.Unmarshal([]byte(val), &names); err != nil {
+			i.enabledTools = nil
+			return fmt.Errorf("decode intercept tool scope: %w", err)
 		}
+		m := make(map[string]bool, len(names))
+		for _, n := range names {
+			m[n] = true
+		}
+		i.enabledTools = m
 	}
 	return nil
 }
@@ -254,6 +276,7 @@ func (i *Interceptor) rules() ([]compiledRule, error) {
 // (i.e. it should enter the rule-matching path). Uses the same double-check lock
 // pattern as rules().
 func (i *Interceptor) IsToolEnabled(name string) bool {
+	name = toolidentity.Canonical(name)
 	i.mu.RLock()
 	if i.enabledTools != nil {
 		v := i.enabledTools[name]
@@ -265,7 +288,11 @@ func (i *Interceptor) IsToolEnabled(name string) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.enabledTools == nil {
-		_ = i.loadLocked()
+		if err := i.loadLocked(); err != nil {
+			// Let Match surface the rule-read failure as an ask instead of
+			// bypassing interception while the enabled-tools cache is cold.
+			return true
+		}
 	}
 	return i.enabledTools[name]
 }
@@ -304,31 +331,231 @@ func (i *Interceptor) SetEnabledTools(tools []string) error {
 	return nil
 }
 
-// Decision is the outcome of a successful rule match.
+// Decision is the outcome of a rule or model review.
 type Decision struct {
-	Action         string // "allow" | "deny" | "ask"
-	Message        string
-	RuleID         int64
-	TimeoutEnabled bool
-	TimeoutSeconds int
-	TimeoutAction  string // "deny" | "allow"
+	ModelInput       json.RawMessage
+	ModelInputDigest string
+	ModelFallback    bool
+	RuleName         string
+	ConfigDigest     string
+	ProfileID        int64
+	Action           string // "allow" | "deny" | "ask"
+	Message          string
+	RuleID           int64
+	TimeoutEnabled   bool
+	TimeoutSeconds   int
+	TimeoutAction    string // "deny" | "allow"
+}
+
+const (
+	settingJudgeEnabled          = "llm_judge_enabled"
+	settingJudgeProfileID        = "llm_judge_profile_id"
+	settingJudgePrompt           = "llm_judge_prompt"
+	settingJudgeTimeoutSecs      = "llm_judge_timeout_seconds"
+	settingJudgeFailAction       = "llm_judge_fail_action"
+	settingJudgeAskTimeoutSecs   = "llm_judge_ask_timeout_seconds"
+	settingJudgeAskTimeoutAction = "llm_judge_ask_timeout_action"
+)
+
+const (
+	defaultJudgeTimeoutSecs      = 15
+	defaultJudgeFailAction       = "ask"
+	defaultJudgeAskTimeoutSecs   = 300
+	defaultJudgeAskTimeoutAction = "deny"
+)
+
+// JudgeConfig is the resolved fallback-judge configuration. FailAction is
+// intentionally restricted to ask or deny: provider failures must never allow.
+type JudgeConfig struct {
+	Enabled           bool   `json:"enabled"`
+	ProfileID         int64  `json:"profile_id"`
+	Prompt            string `json:"prompt"`
+	TimeoutSeconds    int    `json:"timeout_seconds"`
+	FailAction        string `json:"fail_action"`
+	AskTimeoutSeconds int    `json:"ask_timeout_seconds"`
+	AskTimeoutAction  string `json:"ask_timeout_action"`
+}
+
+func (i *Interceptor) judgeConfig() JudgeConfig {
+	c := JudgeConfig{
+		Enabled:           i.db.GetBool(settingJudgeEnabled, false),
+		ProfileID:         int64(i.getSettingInt(settingJudgeProfileID, 0)),
+		TimeoutSeconds:    i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
+		FailAction:        i.getSettingChoice(settingJudgeFailAction, defaultJudgeFailAction, "ask", "deny"),
+		AskTimeoutSeconds: i.getSettingInt(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
+		// Legacy "allow" values resolve to deny: an approval timeout must
+		// never execute the unreviewed tool call.
+		AskTimeoutAction: i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "deny"),
+	}
+	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
+		c.Prompt = v
+	} else {
+		c.Prompt = DefaultJudgePrompt
+	}
+	if c.TimeoutSeconds <= 0 {
+		c.TimeoutSeconds = defaultJudgeTimeoutSecs
+	}
+	if c.AskTimeoutSeconds <= 0 {
+		c.AskTimeoutSeconds = defaultJudgeAskTimeoutSecs
+	}
+	return c
+}
+
+func (i *Interceptor) getSettingInt(key string, def int) int {
+	v, ok, err := i.db.GetSetting(key)
+	if err != nil || !ok {
+		return def
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func (i *Interceptor) getSettingChoice(key, def string, allowed ...string) string {
+	v, ok, err := i.db.GetSetting(key)
+	if err != nil || !ok {
+		return def
+	}
+	v = strings.TrimSpace(v)
+	for _, choice := range allowed {
+		if v == choice {
+			return v
+		}
+	}
+	return def
+}
+
+func (i *Interceptor) GetJudgeConfig() JudgeConfig { return i.judgeConfig() }
+
+// SetJudgeConfig validates and persists judge settings. An empty prompt restores
+// the built-in policy. Legacy stored fail_action=allow values resolve to ask.
+func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	prompt := ""
+	if strings.TrimSpace(c.Prompt) != "" && strings.TrimSpace(c.Prompt) != strings.TrimSpace(DefaultJudgePrompt) {
+		prompt = c.Prompt
+	}
+	values := map[string]string{
+		settingJudgeEnabled:          strconv.FormatBool(c.Enabled),
+		settingJudgeProfileID:        strconv.FormatInt(c.ProfileID, 10),
+		settingJudgeTimeoutSecs:      strconv.Itoa(c.TimeoutSeconds),
+		settingJudgeFailAction:       c.FailAction,
+		settingJudgeAskTimeoutSecs:   strconv.Itoa(c.AskTimeoutSeconds),
+		settingJudgeAskTimeoutAction: c.AskTimeoutAction,
+		settingJudgePrompt:           prompt,
+	}
+	if err := i.db.SetSettings(values); err != nil {
+		return fmt.Errorf("save judge settings: %w", err)
+	}
+	return nil
+}
+
+// Judge reviews an unmatched call. Malformed context always asks a human;
+// provider errors and malformed verdicts use only the configured ask/deny path.
+func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.RawMessage) (Decision, bool) {
+	if i == nil || i.db == nil {
+		return Decision{}, false // dry-run snapshots have no model configuration
+	}
+	if _, _, err := i.db.GetSetting(settingJudgeEnabled); err != nil {
+		return Decision{
+			Action: "ask", ModelFallback: true,
+			Message:        "judge configuration is unavailable; human approval is required: " + err.Error(),
+			TimeoutEnabled: true, TimeoutSeconds: 120, TimeoutAction: "deny",
+		}, true
+	}
+	cfg := i.judgeConfig()
+	i.mu.RLock()
+	reviewer := i.reviewer
+	i.mu.RUnlock()
+	if !cfg.Enabled {
+		return Decision{}, false
+	}
+	if reviewer == nil {
+		return Decision{
+			Action: "ask", ModelFallback: true,
+			Message:        "fallback judge is enabled but no reviewer is configured; human approval is required",
+			TimeoutEnabled: true, TimeoutSeconds: 120, TimeoutAction: "deny",
+		}, true
+	}
+	callCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutSeconds)*time.Second)
+	defer cancel()
+	input, contextErr := BuildReviewInput(callCtx, tool, arguments)
+	cfg.Prompt = EffectiveJudgePrompt(cfg.Prompt)
+	var out Decision
+	var err error
+	var modelInput []byte
+	if contextErr != nil {
+		out = Decision{Action: "ask", ModelFallback: true, Message: "review context is incomplete; human approval is required: " + contextErr.Error()}
+	} else {
+		modelInput, _ = json.Marshal(input)
+		out, err = reviewer(callCtx, cfg.ProfileID, cfg.Prompt, input)
+		if err == nil && callCtx.Err() != nil {
+			err = callCtx.Err()
+		}
+	}
+	if err != nil {
+		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "model review failed; applying the fail-safe action: " + err.Error()}
+	}
+	switch out.Action {
+	case "allow", "ask", "deny":
+	default:
+		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "model verdict was unparseable; applying the fail-safe action"}
+	}
+	out.RuleID = 0
+	if len(modelInput) > 0 {
+		out.ModelInput = modelInput
+		out.ModelInputDigest = digestInput(modelInput)
+	}
+	if out.ProfileID != 0 {
+		cfg.ProfileID = out.ProfileID
+	}
+	out.ProfileID = cfg.ProfileID
+	configJSON, _ := json.Marshal(cfg)
+	out.ConfigDigest = digestInput(configJSON)
+	if strings.TrimSpace(out.Message) == "" {
+		out.Message = "LLM fallback judge verdict: " + out.Action
+	}
+	if out.Action == "ask" {
+		out.TimeoutEnabled = true
+		out.TimeoutSeconds = cfg.AskTimeoutSeconds
+		out.TimeoutAction = cfg.AskTimeoutAction
+	}
+	return out, true
 }
 
 // Match evaluates the rule list (priority DESC) against a tool call.
 // Returns (Decision, true) for the first matching enabled rule, or
 // (Decision{}, false) if no rule matches.
 func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
+	toolName = toolidentity.Canonical(toolName)
 	rules, err := i.rules()
-	if err != nil || len(rules) == 0 {
+	if err != nil {
+		return Decision{
+			Action: "ask", Message: "could not read interception rules; human approval is required: " + err.Error(),
+			TimeoutEnabled: true, TimeoutSeconds: 120, TimeoutAction: "deny",
+		}, true
+	}
+	if len(rules) == 0 {
 		return Decision{}, false
 	}
+	now := time.Now()
 	for _, r := range rules {
+		if r.ExpiresAt != nil && !r.ExpiresAt.After(now) {
+			continue
+		}
 		if ruleMatches(r, toolName, input) {
 			msg := r.Message
 			if msg == "" {
 				msg = defaultMessage(r.Action, r.Name)
 			}
+			configJSON, _ := json.Marshal(r.InterceptRule)
 			return Decision{
+				RuleName:       r.Name,
+				ConfigDigest:   digestInput(configJSON),
 				Action:         r.Action,
 				Message:        msg,
 				RuleID:         r.ID,
@@ -368,6 +595,21 @@ func defaultMessage(action, name string) string {
 	}
 }
 
+// Log persists an already-decided rule or model outcome for audit history. It
+// is best-effort and never changes the tool decision.
+func (i *Interceptor) Log(ctx context.Context, convID int64, dec Decision, toolName string, input []byte, status string) {
+	toolName = toolidentity.Canonical(toolName)
+	if i == nil || i.db == nil {
+		return // dry-run policy snapshots intentionally have no audit database
+	}
+	taskID, agentName := taskInfoFromCtx(ctx)
+	audit := auditFor(ctx, dec, input, status)
+	id, err := i.db.CreateDecidedIntercept(dec.RuleID, convID, taskID, agentName, toolName, input, status, dec.Message, audit)
+	if err == nil {
+		i.bindResult(ctx, id, audit)
+	}
+}
+
 // HandleAsk creates a pending approval record and blocks until the user decides
 // (via /api/intercept/pending/{id}/decide) or the per-rule timeout elapses.
 // Returns true if the user approved.
@@ -377,14 +619,17 @@ func defaultMessage(action, name string) string {
 // page shows it and the sidebar badge lights up. The worker thread blocks just
 // like in a chat session — the user must visit the approvals page to unblock it.
 func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision, toolName string, input []byte) bool {
+	toolName = toolidentity.Canonical(toolName)
 	ruleID := dec.RuleID
 	taskID, agentName := taskInfoFromCtx(ctx)
 	taskEmit := taskEmitFromCtx(ctx)
 
-	pendingID, err := i.db.CreateInterceptPending(ruleID, convID, taskID, agentName, toolName, input)
+	audit := auditFor(ctx, dec, input, "pending")
+	pendingID, err := i.db.CreateInterceptPendingWithAudit(ruleID, convID, taskID, agentName, toolName, input, dec.Message, audit)
 	if err != nil {
 		return false
 	}
+	i.bindResult(ctx, pendingID, audit)
 
 	detail, _ := json.Marshal(map[string]any{
 		"pending_id": pendingID,
@@ -408,6 +653,11 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 
 	ch := i.pending.add(pendingID)
 	defer i.pending.remove(pendingID)
+	// A polling client can decide after INSERT commits but before the channel
+	// exists. Re-read after registration so that decision cannot be lost.
+	if allowed, decided := i.savedDecision(pendingID, dec.TimeoutAction == "allow"); decided {
+		return allowed
+	}
 
 	if !dec.TimeoutEnabled {
 		// No timeout: wait indefinitely until user decides or worker stops.
@@ -415,8 +665,12 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		case allowed := <-ch:
 			return allowed
 		case <-ctx.Done():
-			_ = i.db.DecideInterceptPending(pendingID, "denied")
-			return false
+			resolved, err := i.db.ResolveInterceptAudit(pendingID, "denied", "deny", "work was cancelled")
+			if err != nil || resolved {
+				return false
+			}
+			allowed, _ := i.savedDecision(pendingID, dec.TimeoutAction == "allow")
+			return allowed
 		}
 	}
 
@@ -431,13 +685,42 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		return allowed
 	case <-timer.C:
 		allowed := dec.TimeoutAction == "allow"
-		_ = i.db.DecideInterceptPending(pendingID, "timeout")
+		action := "deny"
+		if allowed {
+			action = "allow"
+		}
+		resolved, err := i.db.ResolveInterceptAudit(pendingID, "timeout", action, "approval timed out")
+		if err != nil {
+			return false
+		}
+		if !resolved {
+			// A human decision won the race; honor it instead of applying the
+			// timeout action to an already-settled request.
+			allowed, _ := i.savedDecision(pendingID, allowed)
+			return allowed
+		}
 		return allowed
 	case <-ctx.Done():
-		_ = i.db.DecideInterceptPending(pendingID, "denied")
-		return false
+		resolved, err := i.db.ResolveInterceptAudit(pendingID, "denied", "deny", "work was cancelled")
+		if err != nil || resolved {
+			return false
+		}
+		allowed, _ := i.savedDecision(pendingID, dec.TimeoutAction == "allow")
+		return allowed
 	}
 }
+
+// savedDecision re-reads a settled request. decided is false while it is still
+// pending or cannot be read, in which case the caller must keep waiting or deny.
+func (i *Interceptor) savedDecision(pendingID int64, timeoutAllowed bool) (allowed, decided bool) {
+	saved, err := i.db.GetInterceptPending(pendingID)
+	if err != nil || saved == nil || saved.Status == "pending" {
+		return false, false
+	}
+	return saved.Status == "allowed" || (saved.Status == "timeout" && timeoutAllowed), true
+}
+
+var ErrAlreadyDecided = errors.New("intercept request was already decided or does not exist; refresh the records")
 
 // Decide resolves a pending request. Called by the HTTP decide endpoint.
 func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
@@ -445,8 +728,16 @@ func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
 	if allowed {
 		status = "allowed"
 	}
-	if err := i.db.DecideInterceptPending(pendingID, status); err != nil {
+	action, reason := "deny", "human denied execution"
+	if allowed {
+		action, reason = "allow", "human approved execution"
+	}
+	resolved, err := i.db.ResolveInterceptAudit(pendingID, status, action, reason)
+	if err != nil {
 		return err
+	}
+	if !resolved {
+		return ErrAlreadyDecided
 	}
 	i.pending.resolve(pendingID, allowed)
 	return nil

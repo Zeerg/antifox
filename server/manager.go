@@ -22,6 +22,7 @@ import (
 	"antifox/enrich"
 	"antifox/guard"
 	"antifox/intercept"
+	"antifox/llmrec"
 	"antifox/resetdata"
 	"antifox/security/audit"
 	"antifox/security/policy"
@@ -159,6 +160,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	resetdata.ApplyPending(pg, dir, skillDir)
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg), taint: policy.NewTaint(0, 0)}
 	m.audit = audit.NewRecorder(pg, 1024)
+	llmrec.SetDefaultAuditor(m.audit)
 	m.risk = guard.NewRiskEvaluator(pg).WithTaint(m.taint).WithAudit(m.audit)
 	// Load trusted reverse-proxy networks (default: loopback only). A proxy not on
 	// loopback must be declared via the auth.trusted_proxies setting, else its
