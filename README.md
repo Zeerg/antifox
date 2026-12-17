@@ -80,7 +80,7 @@ Open **http://localhost:8787**.
 
 ### Option 3: Build from source
 
-The **full source is open** (AGPL-3.0). Requires Go 1.24+ / Node 20+ / PostgreSQL / Python 3 (report rendering):
+The **full source is open** (AGPL-3.0). Requires Go 1.24+ / Node 24+ / PostgreSQL / Python 3 (report rendering):
 
 ```bash
 cd web && npm ci && NEXT_EXPORT=1 npx next build && cd ..  # frontend static export (npm ci installs the locked versions)

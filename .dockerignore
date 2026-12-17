@@ -7,3 +7,10 @@ server/webui/dist
 data
 *.db
 transcripts
+# secrets never enter the build context
+.env
+.env.*
+!.env.example
+# build outputs are produced inside the image
+dist
+server/skillsdist

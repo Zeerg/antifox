@@ -320,7 +320,7 @@ export default function MCPPage() {
               <Input
                 id="m-args"
                 className="font-mono"
-                placeholder="-y @modelcontextprotocol/server-filesystem@1.0.0 /data"
+                placeholder="-y @modelcontextprotocol/server-filesystem@2.4.2 /data"
                 value={form.args}
                 onChange={(e) => setF({ args: e.target.value })}
               />

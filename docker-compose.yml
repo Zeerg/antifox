@@ -1,9 +1,10 @@
 services:
   postgres:
-    image: antifox-postgres:local
+    image: antifox-postgres:${ANTIFOX_TAG:?set ANTIFOX_TAG in .env}
     build:
       context: .
       dockerfile: Dockerfile.postgres
+    pull_policy: never
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-antifox}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
@@ -18,7 +19,13 @@ services:
     restart: unless-stopped
 
   antifox:
-    image: ghcr.io/zeerg/antifox:${ANTIFOX_TAG:-latest}
+    # Built locally from this checkout; never pulled from a registry.
+    image: antifox:${ANTIFOX_TAG:?set ANTIFOX_TAG in .env}
+    build:
+      context: .
+      args:
+        VERSION: ${ANTIFOX_TAG}
+    pull_policy: never
     depends_on:
       postgres:
         condition: service_healthy
@@ -31,7 +38,8 @@ services:
       ANTIFOX_LLM_BASE_URL: ${ANTIFOX_LLM_BASE_URL:-}
       ANTIFOX_LLM_PROXY: ${ANTIFOX_LLM_PROXY:-}
     ports:
-      - "8787:8787"
+      # Keep the unauthenticated UI/API on loopback unless the operator opts in.
+      - "${ANTIFOX_BIND:-127.0.0.1}:8787:8787"
       # The traffic proxy (8788) binds container loopback only and is NOT
       # published — it has no client authentication and would be abused as an
       # open proxy if exposed. If remote use is truly needed, add auth + network

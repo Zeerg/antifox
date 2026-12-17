@@ -52,3 +52,6 @@ server/skillsdist/
 
 # claude 会话导出（临时，不提交）
 *-this-session-is-being-continued-*.txt
+
+# installed locally to generate the lockfile; the image runs npm ci
+/docker/npm-tools/node_modules/
