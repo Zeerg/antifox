@@ -108,6 +108,7 @@ type Engine struct {
 	stamped      sync.Map // taskID -> bool, whether first_run_at was stamped (once per process)
 	inflight     sync.Map // taskID -> *int64, count of in-flight planner.Plan + worker.Execute (for drain)
 	coordStarted sync.Map // taskID -> bool, whether the deadline coordinator is running (dedup across Run/reload)
+	wrapUpJudged sync.Map // taskID -> bool, the deadline wrap-up ran its final planner judgment
 
 	// resolve, if set, returns a task's dedicated planner/worker when it pins a
 	// specific LLM profile (nil,nil = use the global active pair). Set once at startup.
@@ -123,6 +124,13 @@ type Engine struct {
 	recoveryOnce  sync.Once
 	// hbInterval overrides executionHeartbeatInterval in tests (0 = default).
 	hbInterval time.Duration
+
+	// completionMu serializes completion finalization/status transitions so
+	// concurrent planner rounds or operator reviews never create duplicate
+	// manifests or race snapshots.
+	completionMu sync.Mutex
+	// planOverride is a test seam replacing planner.Plan (production nil).
+	planOverride func(ctx context.Context, taskID int64) (met bool, reason string, err error)
 }
 
 // nextPlannerRound returns the next planner round number for a task (1-based).
@@ -204,7 +212,10 @@ func (e *Engine) Rerun(ctx context.Context, t *Task) {
 	e.quarantined.Delete(t.ID)
 	t.setPaused(false)
 	e.deadline.Delete(t.ID)     // clear stale absolute deadline (re-stamped on next run)
+	e.stamped.Delete(t.ID)      // allow that re-stamp
 	e.coordStarted.Delete(t.ID) // allow the deadline coordinator to re-arm below
+	e.settling.Delete(t.ID)     // let the new run plan, claim and wrap up at its own deadline
+	e.wrapUpJudged.Delete(t.ID)
 	e.paused.Delete(t.ID)
 	wasStarted := e.Started(t.ID)
 	e.Run(ctx, t) // start loops if not yet running this session; else nudge
@@ -1164,11 +1175,28 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	}
 }
 
-// performPlannerRound executes one planning round.
+// performPlannerRound executes one planning round. Proof-task budgets are
+// reserved atomically before the model is called; exhausted budgets never call
+// the model, never dispatch new intents, and resolve as inconclusive/timeout
+// (or await pending operator review), never as a negative goal conclusion.
 func (e *Engine) performPlannerRound(ctx context.Context, t *Task, source string) {
 	planner, _ := e.snapshotFor(t)
 	if planner == nil || e.IsPaused(t.ID) || isTerminalStatus(t.Status) || e.isSettling(t.ID) || e.isShuttingDown() {
 		return
+	}
+	taskIDInt, taskIDErr := strconv.ParseInt(t.ID, 10, 64)
+	if taskIDErr == nil && taskIDInt > 0 && e.m != nil && e.m.pg != nil {
+		allowed, used, limit, rerr := e.m.pg.ReservePlannerRound(taskIDInt)
+		if rerr != nil {
+			// Budget enforcement fails closed: no model call and no new work.
+			log.Printf("[planner] task %s failed to reserve planner round: %v", t.ID, rerr)
+			return
+		}
+		if !allowed {
+			log.Printf("[planner] task %s planner round budget exhausted (%d/%d); skipping model call", t.ID, used, limit)
+			e.handleProofBudgetExhausted(ctx, t)
+			return
+		}
 	}
 	e.stampFirstRun(t)
 	e.touch(t.ID)
@@ -1182,12 +1210,18 @@ func (e *Engine) performPlannerRound(ctx context.Context, t *Task, source string
 	triggers := t.drainTriggers()
 	e.incInflight(t.ID)
 	stopHeartbeat := e.startTaskHeartbeat(ectx, t)
-	taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
 	var plannerHooks harness.HookRunner
 	if t.Guard != nil {
 		plannerHooks = t.Guard.Hooks()
 	}
-	met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit, plannerHooks)
+	var met bool
+	var reason string
+	var err error
+	if e.planOverride != nil {
+		met, reason, err = e.planOverride(ectx, taskIDInt)
+	} else {
+		met, reason, err = planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit, plannerHooks)
+	}
 	stopHeartbeat()
 	e.decInflight(t.ID)
 	switch {
@@ -1196,16 +1230,9 @@ func (e *Engine) performPlannerRound(ctx context.Context, t *Task, source string
 		log.Printf("[planner] task %s planning error: %v", t.ID, err)
 	case met:
 		log.Printf("[planner] task %s judged goal achieved: %s", t.ID, reason)
-		// all goals achieved → persist the task status as done (the frontend DTO shows that terminal state first).
-		if _, err := e.setTaskTerminal(t.ID, "done", "goal_met", false); err != nil {
-			log.Printf("[planner] task %s failed to persist completion: %v", t.ID, err)
-		}
-		// Task judged complete → immediately cancel running workers: their
-		// in-flight intents are now meaningless. Next worker-loop iteration
-		// hits the terminal gate and stops claiming; the cancelled batch goes
-		// through the "task completed" branch below → classified stopped (not
-		// blocked).
-		e.cancelExec(t.ID, agent.AbortGoalMet)
+		// Model-asserted completion is only a request to evaluate the DB
+		// completion gate; it can never directly mark the task done.
+		e.handlePlannerMet(ctx, t, reason)
 	default:
 		// Cancellation/pause/quarantine is not a completed planning round;
 		// never mutate the graph after the execution context has been fenced.
@@ -1216,10 +1243,19 @@ func (e *Engine) performPlannerRound(ctx context.Context, t *Task, source string
 		}
 		// If the model ended an unmet, drained round without work, turn the
 		// measured coverage gap into concrete work instead of silently stalling.
-		if intentID, coverageErr := agent.EnsureCoverageIntent(e.m.assets, t.Store, taskIDInt); coverageErr != nil {
-			log.Printf("[planner] task %s coverage backstop failed: %v", t.ID, coverageErr)
-		} else if intentID > 0 {
-			log.Printf("[planner] task %s coverage backstop created intent #%d", t.ID, intentID)
+		// Proof tasks in final mode (budget consumed) must not dispatch new work.
+		coverageAllowed := true
+		if taskIDErr == nil && taskIDInt > 0 && e.m != nil && e.m.pg != nil {
+			if allowed, _, gateErr := e.m.pg.CanDispatchNewWork(taskIDInt); gateErr != nil || !allowed {
+				coverageAllowed = false
+			}
+		}
+		if coverageAllowed {
+			if intentID, coverageErr := agent.EnsureCoverageIntent(e.m.assets, t.Store, taskIDInt); coverageErr != nil {
+				log.Printf("[planner] task %s coverage backstop failed: %v", t.ID, coverageErr)
+			} else if intentID > 0 {
+				log.Printf("[planner] task %s coverage backstop created intent #%d", t.ID, intentID)
+			}
 		}
 		log.Printf("[planner] task %s planning done", t.ID)
 	}

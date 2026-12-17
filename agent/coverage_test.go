@@ -22,7 +22,7 @@ func TestCoverageToolsGapIntentAndProofGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	exploration := d.Exploration(task.ExplorationID)
-	_, err = exploration.AddGoal(map[string]any{"text": "complete HTTP testing"}, "test")
+	goalID, err := exploration.AddGoal(map[string]any{"text": "complete HTTP testing"}, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +37,7 @@ func TestCoverageToolsGapIntentAndProofGate(t *testing.T) {
 	results := insert["results"].([]any)
 	assetID := int64(results[0].(map[string]any)["id"].(float64))
 
-	_, err = exploration.AddNode(db.KindFact, map[string]any{
+	factID, err := exploration.AddNode(db.KindFact, map[string]any{
 		"summary": "Tested SQL injection; no injection was found.",
 	}, 5, "confirmed", "test", []int64{assetID})
 	if err != nil {
@@ -76,6 +76,19 @@ func TestCoverageToolsGapIntentAndProofGate(t *testing.T) {
 	}
 	if !strings.Contains(scopeResult.Flatten(), "requires operator approval") {
 		t.Fatalf("add_task_scope must not expand an existing scope without approval: %s", scopeResult.Flatten())
+	}
+
+	proofInput, _ := json.Marshal(map[string]any{"goal_id": goalID, "evidence_id": factID, "reason": "injection testing finished"})
+	proofResult, err := tools.proveGoal().Call(context.Background(), proofInput, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(proofResult.Flatten(), "task completion blocked") || !strings.Contains(proofResult.Flatten(), "auth") {
+		t.Fatalf("final proof should be blocked by class gaps: %s", proofResult.Flatten())
+	}
+	goal, _ := exploration.GetNode(goalID)
+	if goal.State != "open" || tools.GoalMet {
+		t.Fatalf("blocked proof mutated goal completion: state=%s GoalMet=%v", goal.State, tools.GoalMet)
 	}
 
 	intentID, err := EnsureCoverageIntent(d.Assets(), exploration, task.ID)

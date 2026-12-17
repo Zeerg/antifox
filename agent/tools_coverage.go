@@ -108,6 +108,47 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 	)
 }
 
+// CoverageCompletionError prevents the final proof from ending a task while the
+// scope still has unrecorded assets or applicable problem domains. Per-goal
+// proofs that leave other goals open remain allowed. It is the central coverage
+// gate shared by agent tools and server-side completion finalization.
+func CoverageCompletionError(as *db.AssetStore, ts *db.ExplorationStore, taskID int64) error {
+	if as == nil || ts == nil || taskID <= 0 {
+		return nil
+	}
+	required, err := as.TaskCoverageRequired(taskID)
+	if err != nil {
+		return fmt.Errorf("coverage requirement check before task completion failed: %w", err)
+	}
+	if !required {
+		return nil
+	}
+	coverage, err := as.TaskCoverage(taskID, ts.ID())
+	if err != nil {
+		return fmt.Errorf("coverage check before task completion failed: %w", err)
+	}
+	classCoverage, err := as.TaskClassCoverageAll(taskID, ts.ID())
+	if err != nil {
+		return fmt.Errorf("class coverage check before task completion failed: %w", err)
+	}
+	if coverage.Tested < coverage.Denominator {
+		return fmt.Errorf("task completion blocked: %d of %d in-scope assets have no confirmed fact or finding; use list_untested_assets and dispatch gap intents", coverage.Denominator-coverage.Tested, coverage.Denominator)
+	}
+	if classCoverage.AssetsWithGaps > 0 {
+		if len(classCoverage.Assets) > 0 {
+			asset := classCoverage.Assets[0]
+			return fmt.Errorf("task completion blocked: asset %d (%s) still has untested domains [%s]; dispatch focused coverage intents and record positive or negative conclusions", asset.AssetID, asset.Label, strings.Join(asset.Missing, ", "))
+		}
+		return fmt.Errorf("task completion blocked: %d assets still have untested domains", classCoverage.AssetsWithGaps)
+	}
+	return nil
+}
+
+// coverageCompletionError delegates to the shared exported coverage gate.
+func (t *ToolSet) coverageCompletionError() error {
+	return CoverageCompletionError(t.as, t.ts, t.taskID)
+}
+
 type coverageIntentMeta struct {
 	AssetID        int64
 	Domains        []string
@@ -176,6 +217,9 @@ func hasCoverageContinuation(intents []*db.Node, parentID int64) bool {
 func EnsureCoverageIntent(as *db.AssetStore, ts *db.ExplorationStore, taskID int64) (int64, error) {
 	if as == nil || ts == nil || taskID <= 0 {
 		return 0, nil
+	}
+	if allowed, _, err := ts.DB().CanDispatchNewWork(taskID); err != nil || !allowed {
+		return 0, err
 	}
 	required, err := as.TaskCoverageRequired(taskID)
 	if err != nil || !required {

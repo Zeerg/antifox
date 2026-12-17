@@ -191,7 +191,7 @@ func TestColdDigestHundredsOfFactsExpandWithoutOverviewGrowth(t *testing.T) {
 		}
 	}
 
-	// A folded real fact is still valid proof.
+	// A folded real fact is still valid proof; a derived digest is not evidence.
 	goalID, err := store.AddGoal(map[string]any{"text": "canonical folded evidence remains usable"}, "test")
 	if err != nil {
 		t.Fatal(err)
@@ -200,6 +200,15 @@ func TestColdDigestHundredsOfFactsExpandWithoutOverviewGrowth(t *testing.T) {
 	proofResult, err := tools.proveGoal().Call(context.Background(), proof, nil)
 	if err != nil || strings.Contains(proofResult.Flatten(), "must identify") {
 		t.Fatalf("folded real fact could not prove goal: %s err=%v", proofResult.Flatten(), err)
+	}
+	secondGoal, err := store.AddGoal(map[string]any{"text": "digest cannot substitute for evidence"}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	digestProof, _ := json.Marshal(map[string]any{"goal_id": secondGoal, "evidence_id": digest.ID, "reason": "must be rejected"})
+	rejected, err := tools.proveGoal().Call(context.Background(), digestProof, nil)
+	if err != nil || !strings.Contains(rejected.Flatten(), "must identify a real fact or finding") {
+		t.Fatalf("digest was accepted as canonical proof: %s err=%v", rejected.Flatten(), err)
 	}
 
 	// Deriving live work from a folded fact revives it and its upstream intent at

@@ -90,6 +90,9 @@ type ToolSet struct {
 	resolveTraffic func(taskID int64, repro json.RawMessage) json.RawMessage
 	// notifyFinding wakes the planner after the finding and reproduction are stored.
 	notifyFinding func(intentID int64, summary string)
+	// deliverableSnapshot is the host callback used by submit_deliverable to
+	// snapshot/hash a worker's deliverable file (nil = fail safely).
+	deliverableSnapshot DeliverableSnapshotFunc
 }
 
 // SetNotify wires the planner-wake callback (see ToolSet.notify). Set by callers
@@ -497,6 +500,15 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary must not be empty")
 	}
+	if t.ts != nil && t.taskID > 0 {
+		allowed, reason, err := t.ts.DB().CanDispatchNewWork(t.taskID)
+		if err != nil {
+			return 0, fmt.Errorf("dispatch gate failed closed; intent was not created: %w", err)
+		}
+		if !allowed {
+			return 0, fmt.Errorf("new work blocked: %s", reason)
+		}
+	}
 	// Validate anchors first (before creating the node — bad anchors would leave orphan intents).
 	parents := pidList(it.ParentIDs)
 	for _, pidv := range parents {
@@ -610,7 +622,7 @@ func (t *ToolSet) listGoals() actool.CoreTool {
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return writeTool("prove_goal", "Call when you judge that a finding/fact proves a goal achieved: links the evidence node to the goal node and marks the goal met.",
+	return writeTool("prove_goal", "Call when a confirmed finding/fact proves a goal achieved: records an evidence-backed achieved conclusion for the goal (validated and auto-approved). For a negative scope conclusion use conclude_goal (requires operator approval and does not complete the goal).",
 		obj(map[string]any{
 			"goal_id":     idp("goal node id"),
 			"evidence_id": idp("id of the finding/fact node that proves it"),
@@ -623,42 +635,17 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 				Reason     string          `json:"reason"`
 			}
 			_ = json.Unmarshal(in, &a)
-			goal, ev := pid(a.GoalID), pid(a.EvidenceID)
-			if goal == 0 || ev == 0 {
-				return actool.Errorf("goal_id and evidence_id are required"), nil
-			}
-			_ = t.ts.Link(ev, db.RelProves, goal)
-			_ = t.ts.SetNodeState(goal, "met")
-			// After marking a goal met, check whether [ALL goals] of this task are
-			// met; if so, the task auto-completes (GoalMet set) — no need for the model
-			// to call goal_met explicitly.
-			if goals, err := t.ts.ListByKind(db.KindGoal, 1000); err == nil && len(goals) > 0 {
-				allMet := true
-				for _, g := range goals {
-					if g.State != "met" {
-						allMet = false
-						break
-					}
-				}
-				if allMet {
-					t.GoalMet = true
-					t.Reason = fmt.Sprintf("all %d goals met (last triggered by goal %d)", len(goals), goal)
-					return actool.Text(fmt.Sprintf("goal %d marked met; all goals of this task achieved — task auto-judged complete", goal)), nil
-				}
-			}
-			return actool.Text(fmt.Sprintf("goal %d marked met", goal)), nil
+			return t.proveGoalResult(pid(a.GoalID), pid(a.EvidenceID), a.Reason)
 		})
 }
 
 func (t *ToolSet) goalMet() actool.CoreTool {
-	return writeTool("goal_met", "[Immediately end the entire task] — call only when you are certain that [ALL task goals are truly achieved and the whole task wraps up] (this means the task AS A WHOLE is complete; achieving just one goal / one flag / one vulnerability does NOT count — use prove_goal for that goal instead). WARNING: it is NOT for 'ending this planning round': if no new intents to dispatch this round, or waiting on worker output, [just end the round — do NOT call this tool] (0 intents is perfectly normal). Normal judging should prefer prove_goal to prove goals one by one; goal_met is only the way to bypass per-goal proof and wrap up globally.",
-		obj(map[string]any{"reason": str("achievement reason (must be evidence that the goal is truly achieved — not a round-ending reason like 'no new directions this round')")}, "reason"),
+	return writeTool("goal_met", "[Evidence-gated final completion check] — never use this to end a planning round. It only succeeds after every task goal has an approved evidence-backed conclusion (and, in proof mode, verified deliverables); it cannot bypass per-goal proof. For a negative scope conclusion use conclude_goal, which remains proposed for operator review. Zero new intents this round is normal — just end the round.",
+		obj(map[string]any{"reason": str("completion reason (must reflect the already-approved goal conclusions, not a round-ending reason)")}, "reason"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Reason string }
 			_ = json.Unmarshal(in, &a)
-			t.GoalMet = true
-			t.Reason = a.Reason
-			return actool.Text("acknowledged: goal marked met"), nil
+			return t.goalMetResult(a.Reason)
 		})
 }
 
@@ -1266,8 +1253,8 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 func (t *ToolSet) PlannerTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(), t.expandDigest(),
-		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
-		t.killWorkTool(), t.steerWorkTool(),
+		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.concludeGoal(), t.goalMet(),
+		t.setConstraints(), t.killWorkTool(), t.steerWorkTool(),
 		// report_finding: if the planner itself has confirmed a vuln during situation review, it can record it directly (same tool as worker).
 		t.addFinding(),
 		// Task scope and coverage tools drive focused gap planning.

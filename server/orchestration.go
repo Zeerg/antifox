@@ -215,9 +215,14 @@ func (s *Server) toolListTasks() actool.CoreTool {
 					if pt.LifecycleReason != "" {
 						row["lifecycle_reason"] = pt.LifecycleReason
 					}
+					if pt.CompletionResult != "" {
+						row["completion_result"] = pt.CompletionResult
+					}
 					if pt.HeartbeatAt != nil {
 						row["heartbeat_at"] = pt.HeartbeatAt.Format(time.RFC3339)
 					}
+					row["task_mode"] = pt.TaskMode
+					row["max_planner_rounds"] = pt.MaxPlannerRounds
 				}
 				if t.LLMProfileID == nil {
 					row["llm_profile"] = "(active profile)"
@@ -425,6 +430,12 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedAgentPrompt("planner", "prompt_antistall_planner_v1", "anti-stall floor plus state-aware exhausted/blocked continuation")
 	s.reseedAgentPrompt("worker", "prompt_domains_worker_v1", "adjacent problem-domain self-check and domain-labelled negative facts")
 	s.reseedAgentPrompt("pentest", "prompt_domains_pentest_v1", "problem-domain pass and explicit negative-result recording")
+	// Evidence-gated completion: updated planner/worker instructions plus the new
+	// conclude_goal / submit_deliverable tool rows (and refreshed prove_goal /
+	// goal_met descriptions) must reach already-seeded DBs once.
+	s.reseedAgentPrompt("planner", "prompt_evidence_gated_completion_planner_v1", "evidence-gated goal conclusions, negative review, proof budgets and deliverable completion")
+	s.reseedAgentPrompt("worker", "prompt_evidence_gated_completion_worker_v1", "deliverable snapshot declaration guidance")
+	s.seedEvidenceGatedCompletionTools()
 	s.migrateSeedTextToEnglish()
 	s.bumpWorkerRunSecondsTo1200() // worker per-round wall-clock 600→1200s (default value only when not user-customized; ref AntiFox 0.3.3)
 	// Note: pentest's default tool bindings need no migration — BuiltinToolSeeds
@@ -633,6 +644,46 @@ func (s *Server) reseedAgentPrompt(key, flag, note string) {
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
 	log.Printf("[%s] prompt updated (%s)", key, note)
+}
+
+// seedEvidenceGatedCompletionTools backfills the evidence-gated completion tools
+// into already-seeded DBs ONCE (SeedTool is first-insert-only). New tools
+// (conclude_goal, submit_deliverable) are inserted with their default agent
+// bindings; changed descriptions/schemas for existing system tools (prove_goal,
+// goal_met) are refreshed without touching user bindings or enabled flags.
+func (s *Server) seedEvidenceGatedCompletionTools() {
+	const flag = "tool_seed_evidence_gated_completion_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	want := map[string]bool{
+		"conclude_goal":      true,
+		"submit_deliverable": true,
+		"prove_goal":         true,
+		"goal_met":           true,
+	}
+	ok := true
+	for _, sd := range agent.BuiltinToolSeeds() {
+		if !want[sd.Key] {
+			continue
+		}
+		schema, _ := json.Marshal(sd.Schema)
+		agents, _ := json.Marshal(sd.Agents)
+		if err := s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agents); err != nil {
+			ok = false
+			log.Printf("[tools] completion seed %s failed: %v", sd.Key, err)
+			continue
+		}
+		if err := s.m.pg.RefreshToolDefaults(sd.Key, sd.Desc, schema); err != nil {
+			ok = false
+			log.Printf("[tools] completion refresh %s failed: %v", sd.Key, err)
+		}
+	}
+	if !ok {
+		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+	log.Printf("[tools] seeded/refreshed evidence-gated completion tools (conclude_goal, submit_deliverable, prove_goal, goal_met)")
 }
 
 // refreshReportFindingSchema pushes report_finding's CODE schema to the DB tools table

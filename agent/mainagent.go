@@ -59,6 +59,7 @@ const mainAgentDefaultTmpl = `You are the "main agent" of an authorized penetrat
 3. Steering (turn the human's intent into system actions):
    - Human wants to "change direction / emphasize a vuln class / focus an area" → write a hint with add_hint (the planner reads it next round).
    - Human wants to "test a specific target right now" → inject a high-priority intent directly with add_intent (priority 8-10).
+   - Human states an operation boundary (allowed targets/techniques or forbidden actions) → register it with set_constraints using concrete, self-contained values.
 4. Reply concisely in plain language: what you did and which findings you recorded.
 
 Current task goal: {{.Goal}}
@@ -90,7 +91,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, as *db.AssetStore, t
 	base := append(tsx.MainAgentTools(), actool.DefaultTools()...)
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
-	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir), def)
+	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir)+constraintBlock(ts), def)
 	opts := agentcore.Options{
 		Provider:        m.prov,
 		SystemPrompt:    system,

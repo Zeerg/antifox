@@ -7,6 +7,7 @@ import (
 
 	"antifox/db"
 	"antifox/engine/agentcore"
+	"antifox/engine/harness"
 	acperm "antifox/engine/permission"
 	actool "antifox/engine/tool"
 )
@@ -22,6 +23,12 @@ const goalsDefaultTmpl = `You are the pentest goal decomposer. Your job is to id
 - Vulnerability analysis and the verification process
 - Attack steps, exploitation techniques
 - Result-verification steps
+
+**Operation constraints (extract before decomposing)**:
+- Register explicit operator boundaries with set_constraints: type=deny for forbidden operations and type=allow for explicit operation/target limits.
+- Constraints are not goals or attack steps. Do not invent constraints. If unsure of the type, use deny.
+- Make every constraint self-contained: replace "current target", "this port", and similar references with the concrete host, port, IP, or path from the task.
+- If no operation constraints are stated, do not call set_constraints.
 
 **Decomposition rules**:
 - If the user describes a single final goal → output one
@@ -48,7 +55,7 @@ type GoalSpec struct {
 //
 // emit, when non-nil, receives every LLM step (thinking/tool_use/result) with
 // Worker="planner" so the round-0 goal-decomposition activity is visible in the UI.
-func DecomposeGoals(ctx context.Context, c Config, goalText, desc string, emit func(db.Activity)) []GoalSpec {
+func DecomposeGoals(ctx context.Context, c Config, goalText, desc string, emit func(db.Activity), hooks harness.HookRunner, stores ...*db.ExplorationStore) []GoalSpec {
 	prov, err := c.NewProvider()
 	if err != nil {
 		return nil
@@ -75,6 +82,10 @@ func DecomposeGoals(ctx context.Context, c Config, goalText, desc string, emit f
 			return actool.Text("ok"), nil
 		},
 	})
+	tools := []actool.CoreTool{submitTool}
+	if len(stores) > 0 && stores[0] != nil {
+		tools = append(tools, NewToolSet(stores[0], "goals").setConstraints())
+	}
 	// Description rides in the user message (same channel as the goal), NOT via the
 	// {{.EngagementDescription}} template var — else a prompt that references the var
 	// would inject the description twice. System prompt stays pure static instructions.
@@ -94,10 +105,11 @@ func DecomposeGoals(ctx context.Context, c Config, goalText, desc string, emit f
 	captureRun(ctx, agentcore.Options{
 		Provider:               prov,
 		SystemPrompt:           []string{sys},
-		Tools:                  []actool.CoreTool{submitTool},
+		Tools:                  tools,
 		PermissionMode:         acperm.ModeBypass,
 		DisableBackgroundTasks: true,
 		MaxTurns:               4,
+		Hooks:                  hooks,
 	}, userMsg, captureEmit)
 	if !captured {
 		return nil
