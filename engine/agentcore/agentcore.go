@@ -45,6 +45,10 @@ type Options struct {
 	// after discovery via SearchExtraTools. When non-empty the SDK auto-adds those
 	// two access tools. Empty = classic behavior (all tool schemas sent).
 	DeferredTools []string
+	// AliasTools are dispatch-only aliases (lowercase/snake/uppercase spellings
+	// of official tool names). Their schemas are hidden, but unlike DeferredTools
+	// they are NOT advertised or discoverable through SearchExtraTools.
+	AliasTools []string
 	// UnlockSet gates which deferred tools are currently callable via
 	// ExecuteExtraTool. Nil + non-empty DeferredTools → the SDK seeds one with all
 	// DeferredTools unlocked. Hosts doing skill-gated disclosure pass their own set
@@ -278,6 +282,14 @@ func NewSession(opts Options) *Session {
 			tools = append(tools, tool.NewTaskOutput(), tool.NewTaskStop(), tool.NewTaskList(), tool.NewMonitor())
 		}
 	}
+	// Decorate only after every SDK-injected tool (WebFetch, TodoWrite, background
+	// tasks, etc.) is present. This covers model spelling drift without duplicating
+	// schemas, and contains handler panics inside ordinary tool errors.
+	tools, opts.DeferredTools, opts.AliasTools = tool.AddToolAliasesSeparate(tools, opts.DeferredTools)
+	for i, t := range tools {
+		tools[i] = tool.GuardPanic(t)
+	}
+	s.opts = opts
 	s.registry = tool.NewRegistry(tools...)
 	// Deferred tools: withhold their schemas (harness filters by opts.DeferredTools)
 	// but keep them callable via the two always-loaded access tools. Both close over
@@ -287,8 +299,8 @@ func NewSession(opts Options) *Session {
 		if s.unlock == nil {
 			s.unlock = tool.NewUnlockSet(opts.DeferredTools...)
 		}
-		s.registry.Add(tool.NewSearchExtraTools(s.registry, opts.DeferredTools))
-		s.registry.Add(tool.NewExecuteExtraTool(s.registry, s.unlock))
+		s.registry.Add(tool.GuardPanic(tool.NewSearchExtraTools(s.registry, opts.DeferredTools)))
+		s.registry.Add(tool.GuardPanic(tool.NewExecuteExtraTool(s.registry, s.unlock)))
 	}
 	if opts.Transcript != nil {
 		s.store = opts.Transcript
@@ -453,6 +465,7 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		SystemReminder:     buildSystemReminder(reminderExtra),
 		Tools:              s.registry,
 		DeferredTools:      s.opts.DeferredTools,
+		AliasTools:         s.opts.AliasTools,
 		MaxTokens:          s.opts.MaxTokens,
 		Temperature:        s.opts.Temperature,
 		MaxTurns:           s.opts.MaxTurns,

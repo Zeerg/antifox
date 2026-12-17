@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"antifox/config"
+	"antifox/security/policy"
 	"antifox/selfupdate"
 	"antifox/server"
 )
@@ -46,6 +47,11 @@ func printBanner(addr string) {
 func main() { os.Exit(run()) }
 
 func run() int {
+	if err := policy.IsolateCredentials(); err != nil {
+		fmt.Fprintf(os.Stderr, "credential isolation failed: %v\n", err)
+		return 1
+	}
+
 	// One-click update bootstrap: must run before opening any port or DB. On a staged
 	// upgrade it swaps the binary and returns Restart (we exit 75; the supervisor relaunches
 	// us). Smoke-test child processes short-circuit via ANTIFOX_SELFUPDATE_SMOKE.

@@ -10,10 +10,12 @@ import (
 
 	"antifox/db"
 	"antifox/engine/agentcore"
+	"antifox/engine/harness"
 	"antifox/engine/llm"
 	"antifox/engine/permission"
 	actool "antifox/engine/tool"
 	"antifox/engine/transcript"
+	"antifox/intercept"
 )
 
 // Planner is the event-driven LLM planner (docs §4.3): each time the asset or
@@ -176,7 +178,8 @@ func plannerSystem(goal, workDir string) string {
 // round (may be several — the engine debounces a burst; empty for non-completion
 // wakes). They are surfaced in the prompt so the planner focuses on the fresh
 // yields of what just finished.
-func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, doneIntents []int64, emit func(db.Activity)) (met bool, reason string, err error) {
+func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, doneIntents []int64, emit func(db.Activity), hookRunners ...harness.HookRunner) (met bool, reason string, err error) {
+	ctx = intercept.WithTaskContext(ctx, fmt.Sprintf("%d", taskID), "planner", emit)
 	tsx := NewToolSet(ts, "planner")
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
@@ -243,6 +246,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		// planner gets woken again later anyway.
 		// When clamped (squeezed by the task deadline) use PromptByReason instead (see wrapupSettlementForTask).
 		Settlement: settle,
+	}
+	if len(hookRunners) > 0 && hookRunners[0] != nil {
+		opts.Hooks = hookRunners[0]
 	}
 	if p.tx != nil { // persist raw LLM conversation; one accumulating file per task's planner
 		opts.Transcript = p.tx

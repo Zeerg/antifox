@@ -10,6 +10,9 @@ export interface ResetDataStatus {
     companies: number;
     conversations: number;
     reports: number;
+    security_events?: number;
+    sec_policy_decisions?: number;
+    sec_lab_runs?: number;
   };
   pending: boolean;
   last_result: { at: string; ok: boolean; error: string } | null; // null if a reset never ran

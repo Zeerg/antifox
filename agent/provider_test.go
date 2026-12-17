@@ -4,7 +4,13 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"testing"
+	"time"
+
+	"antifox/engine/llm"
+	"antifox/security/policy"
 )
 
 // TestConnectionSendsSessionHeader: when a session header is configured, the
@@ -51,5 +57,42 @@ func TestConnectionNoSessionHeaderWhenUnset(t *testing.T) {
 	}
 	if got != "" {
 		t.Fatalf("expected no %s header when unset, got %q", hk, got)
+	}
+}
+
+func TestFromEnvAfterCredentialIsolation(t *testing.T) {
+	const helperEnv = "ANTIFOX_PROVIDER_VAULT_TEST_HELPER"
+	if os.Getenv(helperEnv) == "1" {
+		if err := policy.IsolateCredentials(); err != nil {
+			t.Fatalf("IsolateCredentials: %v", err)
+		}
+		cfg, ok := FromEnv()
+		if !ok {
+			t.Fatal("FromEnv did not resolve the vaulted API key")
+		}
+		if cfg.Format != llm.FormatAnthropic || cfg.APIKey != "vaulted-anthropic-key" {
+			t.Fatalf("FromEnv returned format %q and key %q", cfg.Format, cfg.APIKey)
+		}
+		if _, ok := os.LookupEnv("ANTHROPIC_API_KEY"); ok {
+			t.Fatal("API key remains in the process environment")
+		}
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFromEnvAfterCredentialIsolation$")
+	cmd.Env = append(os.Environ(),
+		helperEnv+"=1",
+		// TestMain takes the suite advisory lock before the helper runs. This
+		// helper needs no DB, so avoid inheriting the parent's locked DSN.
+		"ANTIFOX_PG_DSN=",
+		"ANTIFOX_LLM_PROVIDER=",
+		"ANTIFOX_LLM_MODEL=",
+		"ANTHROPIC_API_KEY=vaulted-anthropic-key",
+		"OPENAI_API_KEY=",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("isolated provider helper failed: %v\n%s", err, out)
 	}
 }

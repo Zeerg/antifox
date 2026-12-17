@@ -9,6 +9,8 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+
+	"antifox/engine/toolidentity"
 )
 
 // Behavior is the kind of a permission decision.
@@ -68,7 +70,7 @@ type Context struct {
 type CanUseTool func(ctx context.Context, toolName string, input json.RawMessage, pc Context) Decision
 
 // editTools are auto-allowed under ModeAcceptEdits.
-var editTools = map[string]bool{"Write": true, "Edit": true, "NotebookEdit": true}
+var editTools = map[string]bool{"Write": true, "Edit": true, "MultiEdit": true, "NotebookEdit": true}
 
 // Request bundles everything Evaluate needs without importing the tool package.
 type Request struct {
@@ -84,9 +86,10 @@ type Request struct {
 // decision. Order encodes deny-priority (FR-05.5): an explicit deny rule wins
 // over every mode, including bypass.
 func Evaluate(ctx context.Context, req Request) Decision {
+	toolName := toolidentity.Canonical(req.ToolName)
 	// Stage 1 — deny rules (absolute priority).
-	if matchRule(req.Ctx.Disallowed, req.ToolName) {
-		return Denied("denied: tool '" + req.ToolName + "' is disallowed by policy")
+	if matchRule(req.Ctx.Disallowed, toolName) {
+		return Denied("denied: tool '" + toolName + "' is disallowed by policy")
 	}
 	// A tool that hard-denies (e.g. failed self-validation) is also absolute.
 	if req.ToolDecision.Behavior == Deny {
@@ -105,10 +108,10 @@ func Evaluate(ctx context.Context, req Request) Decision {
 	}
 
 	// Stage 3 — allow rules and mode-based auto-allows.
-	if matchRule(req.Ctx.Allowed, req.ToolName) {
+	if matchRule(req.Ctx.Allowed, toolName) {
 		return Allowed()
 	}
-	if req.Ctx.Mode == ModeAcceptEdits && editTools[req.ToolName] {
+	if req.Ctx.Mode == ModeAcceptEdits && editTools[toolName] {
 		return Allowed()
 	}
 	if req.IsReadOnly {
@@ -121,18 +124,18 @@ func Evaluate(ctx context.Context, req Request) Decision {
 	// Stage 4 — interactive confirmation (only if mode permits prompting).
 	switch req.Ctx.Mode {
 	case ModeDontAsk:
-		return Denied("denied: '" + req.ToolName + "' requires approval but mode is dontAsk")
+		return Denied("denied: '" + toolName + "' requires approval but mode is dontAsk")
 	case ModeAuto:
-		return Denied("denied: '" + req.ToolName + "' not permitted by rules in auto mode")
+		return Denied("denied: '" + toolName + "' not permitted by rules in auto mode")
 	}
 	if req.Ask != nil {
-		d := req.Ask(ctx, req.ToolName, req.Input, req.Ctx)
+		d := req.Ask(ctx, toolName, req.Input, req.Ctx)
 		if d.Behavior == "" {
 			return Denied("denied by approval callback")
 		}
 		return d
 	}
-	return Denied("denied: no approval handler configured for '" + req.ToolName + "'")
+	return Denied("denied: no approval handler configured for '" + toolName + "'")
 }
 
 // matchRule reports whether toolName matches any rule. A rule is either a bare

@@ -21,6 +21,7 @@ import (
 	"antifox/engine/llm"
 	acperm "antifox/engine/permission"
 	"antifox/engine/transcript"
+	"antifox/security/policy"
 )
 
 // Config describes the LLM backend resolved from the environment.
@@ -96,8 +97,8 @@ func compactionConfig(windowTokens int) *compaction.Config {
 //	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials
 func FromEnv() (Config, bool) {
 	prov := os.Getenv("ANTIFOX_LLM_PROVIDER")
-	anthKey := os.Getenv("ANTHROPIC_API_KEY")
-	oaiKey := os.Getenv("OPENAI_API_KEY")
+	anthKey := policy.LookupNonEmpty("ANTHROPIC_API_KEY")
+	oaiKey := policy.LookupNonEmpty("OPENAI_API_KEY")
 
 	if prov == "" {
 		switch {

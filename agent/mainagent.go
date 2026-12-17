@@ -6,10 +6,12 @@ import (
 
 	"antifox/db"
 	"antifox/engine/agentcore"
+	"antifox/engine/harness"
 	"antifox/engine/llm"
 	"antifox/engine/permission"
 	actool "antifox/engine/tool"
 	"antifox/engine/transcript"
+	"antifox/intercept"
 )
 
 // MainAgent is the thin human-interface orchestrator (docs §4.2 / §7). The human
@@ -64,7 +66,8 @@ func mainAgentSystem(goal, workDir string) string {
 // non-nil, receives each execution step (thinking / tool_use / tool_result /
 // text / result) so the main-agent session shows its work — exactly like the
 // worker/planner sessions — not just the final answer.
-func (m *MainAgent) Chat(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal, message string, emit func(db.Activity), notify func()) (string, error) {
+func (m *MainAgent) Chat(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal, message string, emit func(db.Activity), notify func(), hookRunners ...harness.HookRunner) (string, error) {
+	ctx = intercept.WithTaskContext(ctx, fmt.Sprintf("%d", taskID), "mainagent", emit)
 	tsx := NewToolSet(ts, "human")
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
@@ -100,6 +103,9 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, as *db.AssetStore, t
 		Todos:              actool.NewTodoStore(),                // session-scoped scratch todos (TodoWrite), planning only, dropped on exit
 		// Hitting the step budget → the SDK runs wrap-up: output a one-line progress summary to the user. Prompt and wrap-up rounds are editable in the admin UI (default 5 rounds).
 		Settlement: wrapupSettlement("mainagent", nil),
+	}
+	if len(hookRunners) > 0 && hookRunners[0] != nil {
+		opts.Hooks = hookRunners[0]
 	}
 	if m.tx != nil { // persist raw human↔AI conversation; one accumulating file per task
 		opts.Transcript = m.tx

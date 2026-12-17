@@ -12,7 +12,7 @@ import (
 // chatGuard returns a guard wired with the manager's interceptor, used for chat
 // conversations. Called once per applyLLM so a new LLM config always gets a fresh guard.
 func (s *Server) chatGuard() *guard.Guard {
-	return guard.NewWithInterceptor(s.m.interceptor)
+	return s.m.newGuard(s.m.interceptor)
 }
 
 // --- intercept rule CRUD ---
@@ -47,6 +47,28 @@ func (s *Server) interceptCreateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	s.policyChangeMu.Lock()
+	defer s.policyChangeMu.Unlock()
+	gate, err := s.gateInterceptMutation(r.Context(), "intercept-create", func(snapshot *securityPolicySnapshot) {
+		var maxID int64
+		for _, rule := range snapshot.Rules {
+			if rule.ID > maxID {
+				maxID = rule.ID
+			}
+		}
+		// New rows receive a larger id than every existing rule. Matching
+		// NewSnapshot's (priority DESC, id ASC) order keeps the dry run identical
+		// to live evaluation for equal-priority rules.
+		snapshot.Rules = append(snapshot.Rules, req.rule(maxID+1))
+	})
+	if err != nil {
+		writeErr(w, 500, "intercept rule was not saved because its regression gate could not run: "+err.Error())
+		return
+	}
+	if gate.Status != "pass" {
+		writeGateRejection(w, gate)
+		return
+	}
 	rule, err := pg.CreateInterceptRule(req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -75,6 +97,24 @@ func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	s.policyChangeMu.Lock()
+	defer s.policyChangeMu.Unlock()
+	gate, err := s.gateInterceptMutation(r.Context(), "intercept-update", func(snapshot *securityPolicySnapshot) {
+		for i := range snapshot.Rules {
+			if snapshot.Rules[i].ID == id {
+				snapshot.Rules[i] = req.rule(id)
+				return
+			}
+		}
+	})
+	if err != nil {
+		writeErr(w, 500, "intercept rule was not saved because its regression gate could not run: "+err.Error())
+		return
+	}
+	if gate.Status != "pass" {
+		writeGateRejection(w, gate)
+		return
+	}
 	rule, err := pg.UpdateInterceptRule(id, req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -92,6 +132,25 @@ func (s *Server) interceptDeleteRule(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathInt(r, "id")
 	if !ok {
 		writeErr(w, 400, "bad rule id")
+		return
+	}
+	s.policyChangeMu.Lock()
+	defer s.policyChangeMu.Unlock()
+	gate, err := s.gateInterceptMutation(r.Context(), "intercept-delete", func(snapshot *securityPolicySnapshot) {
+		rules := snapshot.Rules[:0]
+		for _, rule := range snapshot.Rules {
+			if rule.ID != id {
+				rules = append(rules, rule)
+			}
+		}
+		snapshot.Rules = rules
+	})
+	if err != nil {
+		writeErr(w, 500, "intercept rule was not deleted because its regression gate could not run: "+err.Error())
+		return
+	}
+	if gate.Status != "pass" {
+		writeGateRejection(w, gate)
 		return
 	}
 	if err := pg.DeleteInterceptRule(id); err != nil {
@@ -117,6 +176,23 @@ func (s *Server) interceptToggleRule(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	s.policyChangeMu.Lock()
+	defer s.policyChangeMu.Unlock()
+	gate, err := s.gateInterceptMutation(r.Context(), "intercept-toggle", func(snapshot *securityPolicySnapshot) {
+		for i := range snapshot.Rules {
+			if snapshot.Rules[i].ID == id {
+				snapshot.Rules[i].Enabled = req.Enabled
+			}
+		}
+	})
+	if err != nil {
+		writeErr(w, 500, "intercept rule was not changed because its regression gate could not run: "+err.Error())
+		return
+	}
+	if gate.Status != "pass" {
+		writeGateRejection(w, gate)
 		return
 	}
 	if err := pg.ToggleInterceptRule(id, req.Enabled); err != nil {
@@ -254,6 +330,19 @@ func (s *Server) interceptSetToolConfig(w http.ResponseWriter, r *http.Request) 
 	if req.EnabledTools == nil {
 		req.EnabledTools = []string{}
 	}
+	s.policyChangeMu.Lock()
+	defer s.policyChangeMu.Unlock()
+	gate, err := s.gateInterceptMutation(r.Context(), "intercept-tool-config", func(snapshot *securityPolicySnapshot) {
+		snapshot.EnabledTools = append([]string(nil), req.EnabledTools...)
+	})
+	if err != nil {
+		writeErr(w, 500, "intercept tool config was not saved because its regression gate could not run: "+err.Error())
+		return
+	}
+	if gate.Status != "pass" {
+		writeGateRejection(w, gate)
+		return
+	}
 	if err := s.m.interceptor.SetEnabledTools(req.EnabledTools); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -275,6 +364,13 @@ type interceptRuleReq struct {
 	TimeoutEnabled bool   `json:"timeout_enabled"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
 	TimeoutAction  string `json:"timeout_action"`
+}
+
+func (req interceptRuleReq) rule(id int64) db.InterceptRule {
+	return db.InterceptRule{ID: id, Name: req.Name, Enabled: req.Enabled, Priority: req.Priority,
+		MatchTarget: req.MatchTarget, MatchType: req.MatchType, Pattern: req.Pattern, Action: req.Action,
+		Message: req.Message, TimeoutEnabled: req.TimeoutEnabled, TimeoutSeconds: req.TimeoutSeconds,
+		TimeoutAction: req.TimeoutAction}
 }
 
 func validateInterceptRuleReq(req interceptRuleReq) error {

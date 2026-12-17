@@ -96,13 +96,15 @@ func permissionForRequest(method, fullPath string) string {
 		return crudPerm(method, "tool")
 	case strings.HasPrefix(p, "/intercept"):
 		return crudPerm(method, "intercept")
+	case strings.HasPrefix(p, "/security/events"), strings.HasPrefix(p, "/security/tasks"):
+		return "log:read"
 	case strings.HasPrefix(p, "/knowledge"):
 		// search/categories/logs are read actions even though search is POST.
 		if p == "/knowledge/search" || p == "/knowledge/categories" || p == "/knowledge/logs" {
 			return "knowledge:read"
 		}
 		return crudPerm(method, "knowledge")
-	case strings.HasPrefix(p, "/settings"):
+	case strings.HasPrefix(p, "/settings"), strings.HasPrefix(p, "/security"):
 		return crudPerm(method, "config")
 	case strings.HasPrefix(p, "/update"):
 		// One-click update lives under system config: check/progress = config:read;

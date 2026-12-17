@@ -1,6 +1,9 @@
 package server
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -20,6 +23,8 @@ import (
 	"antifox/guard"
 	"antifox/intercept"
 	"antifox/resetdata"
+	"antifox/security/audit"
+	"antifox/security/policy"
 	"antifox/traffic"
 )
 
@@ -63,6 +68,9 @@ type Manager struct {
 	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
 	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
+	risk        *guard.RiskEvaluator
+	audit       *audit.Recorder
+	taint       *policy.Taint
 
 	mu        sync.RWMutex
 	tasks     map[string]*Task
@@ -149,7 +157,9 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		return nil, err
 	}
 	resetdata.ApplyPending(pg, dir, skillDir)
-	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg), taint: policy.NewTaint(0, 0)}
+	m.audit = audit.NewRecorder(pg, 1024)
+	m.risk = guard.NewRiskEvaluator(pg).WithTaint(m.taint).WithAudit(m.audit)
 	// Load trusted reverse-proxy networks (default: loopback only). A proxy not on
 	// loopback must be declared via the auth.trusted_proxies setting, else its
 	// forwarded X-Forwarded-For is not honored — prevents private-network clients
@@ -164,6 +174,10 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		} else {
 			m.traffic = tr
 			m.applyGlobalProxy() // restore the persisted global egress proxy (as MITM upstream)
+			tr.OnEgressBlock(m.recordEgressBlock)
+			if err := m.applyRuntimePolicy(); err != nil {
+				log.Printf("[security] runtime policy loaded in fail-closed egress mode: %v", err)
+			}
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
 				if err := tr.Start(); err != nil {
@@ -475,12 +489,68 @@ func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
 func (m *Manager) PG() *pgdb.DB              { return m.pg }
 func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 
+func (m *Manager) newGuard(ic *intercept.Interceptor) *guard.Guard {
+	return guard.NewWithInterceptor(ic).WithRisk(m.risk).WithTaint(m.taint).WithAudit(m.audit).
+		WithEgressPolicyFunc(func() (bool, string, error) {
+			pol, err := m.pg.LoadRuntimePolicy()
+			return pol.EgressMode == traffic.EgressEnforce, pol.EgressAllow, err
+		})
+}
+
+func (m *Manager) applyRuntimePolicy() error {
+	pol, err := m.pg.LoadRuntimePolicy()
+	if err != nil {
+		if m.traffic != nil {
+			_ = m.traffic.SetEgressPolicy(traffic.EgressEnforce, "")
+		}
+		return err
+	}
+	if m.traffic != nil {
+		return m.traffic.SetEgressPolicy(pol.EgressMode, pol.EgressAllow)
+	}
+	return nil
+}
+
+func (m *Manager) recordEgressBlock(host, method, rawURL string) {
+	digest := sha256.Sum256([]byte(rawURL))
+	signals, _ := json.Marshal([]map[string]any{{"id": "egress_scope", "title": "destination outside authorized egress allowlist",
+		"level": "high", "weight": 1, "evidence": host}})
+	if _, err := m.pg.RecordPolicyDecision(pgdb.PolicyDecision{ToolName: "egress", RiskLevel: "high", Confidence: 1,
+		Decision: policy.ActionBlock, Reason: fmt.Sprintf("%s %s refused before connection: outside authorized egress allowlist", method, host),
+		Signals: signals, InputDigest: hex.EncodeToString(digest[:]), PolicyVersion: policy.DefaultPolicyVersion}); err != nil {
+		log.Printf("[security] failed to audit egress refusal for %s: %v", host, err)
+	}
+	if m.audit != nil {
+		attrs := map[string]any{
+			"source": "egress_proxy", "tool": "egress", "host": host, "method": method,
+			"decision": policy.ActionBlock, "reason": "outside authorized egress allowlist",
+			"url_digest": hex.EncodeToString(digest[:]), "risk_level": "high",
+		}
+		m.audit.Emit(context.Background(), &audit.Event{Type: audit.TypeToolBlocked, Severity: audit.SeverityHigh, Attributes: attrs})
+		m.audit.Emit(context.Background(), &audit.Event{Type: audit.TypePolicyVerdict, Severity: audit.SeverityHigh, Attributes: attrs})
+	}
+}
+
 // ProxyAddr returns the recording proxy address agents route through — empty when
 // traffic capture is off, so no proxy is injected (agent runs direct, no recording).
 func (m *Manager) ProxyAddr() string {
-	if m.traffic == nil || !m.TrafficEnabled() {
+	if m.traffic == nil {
 		return ""
 	}
+	if !m.TrafficEnabled() {
+		pol, err := m.pg.LoadRuntimePolicy()
+		if err != nil {
+			// A policy-store failure must not silently turn an enforced
+			// deployment into direct, unrecorded egress. Keep routing through
+			// the proxy; its deny-all policy was installed by
+			// applyRuntimePolicy and will fail closed.
+			return m.traffic.ProxyAddr()
+		}
+		if pol.EgressMode != traffic.EgressEnforce {
+			return ""
+		}
+	}
+	// Enforcement forces proxy routing even when recording is disabled.
 	return m.traffic.ProxyAddr()
 }
 
@@ -523,7 +593,7 @@ func (m *Manager) applyGlobalProxy() {
 // ProxyCACert returns the recording proxy's CA cert path (empty when no proxy or
 // traffic capture is off), which WebFetch trusts to verify HTTPS through the MITM.
 func (m *Manager) ProxyCACert() string {
-	if m.traffic == nil || !m.TrafficEnabled() {
+	if m.ProxyAddr() == "" {
 		return ""
 	}
 	return m.traffic.CACertPath()
@@ -534,6 +604,9 @@ func (m *Manager) Close() error {
 	defer m.mu.Unlock()
 	if m.traffic != nil {
 		m.traffic.Close()
+	}
+	if m.audit != nil {
+		m.audit.Close()
 	}
 	return m.pg.Close()
 }
@@ -550,7 +623,7 @@ func unixOrZero(t *time.Time) int64 {
 	return t.Unix()
 }
 
-func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor) *Task {
+func (m *Manager) taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore) *Task {
 	return &Task{
 		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
 		Name:        pt.Name,
@@ -559,7 +632,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		LLMProfileID:   pt.LLMProfileID,
 		TimeoutSeconds: pt.TimeoutSeconds, FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Egress: pt.Egress,
-		Store:  store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
+		Store:  store, Guard: m.newGuard(m.interceptor), notify: make(chan struct{}, 1),
 	}
 }
 
@@ -570,7 +643,7 @@ func (m *Manager) CreateTask(name, description, goal, egress string, llmProfileI
 	if err != nil {
 		return nil, err
 	}
-	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	t := m.taskFromPG(pt, m.pg.Exploration(pt.ExplorationID))
 	m.mu.Lock()
 	m.tasks[t.ID] = t
 	m.active = t.ID
@@ -613,7 +686,7 @@ func (m *Manager) LoadExisting() []*Task {
 		if _, ok := m.tasks[id]; ok {
 			continue
 		}
-		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+		t := m.taskFromPG(pt, m.pg.Exploration(pt.ExplorationID))
 		m.tasks[id] = t
 		loaded = append(loaded, t)
 	}
@@ -705,6 +778,7 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 		}
 	}
 	m.mu.Unlock()
+	m.emitTaskStopped(id, status)
 	return true, nil
 }
 
@@ -732,6 +806,9 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 		}
 	}
 	m.mu.Unlock()
+	if pgdb.IsTerminal(status) {
+		m.emitTaskStopped(id, status)
+	}
 	return nil
 }
 

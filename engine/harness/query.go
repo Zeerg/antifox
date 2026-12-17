@@ -29,8 +29,11 @@ type QueryInput struct {
 	// list (they stay in Tools and are invoked via ExecuteExtraTool). Empty = all
 	// tool schemas sent as usual.
 	DeferredTools []string
-	MaxTokens     int
-	Temperature   *float64
+	// AliasTools are dispatch-only alias names. Their schemas are hidden but
+	// they are not discoverable through SearchExtraTools.
+	AliasTools  []string
+	MaxTokens   int
+	Temperature *float64
 	// MaxTurns bounds tool-turns (0 = off). MaxDuration bounds wall-clock time,
 	// checked at the turn boundary so a turn is never aborted mid-stream — unlike
 	// cancelling ctx, which cuts an in-flight stream/tool (0 = off).
@@ -350,8 +353,8 @@ func (l *loop) run() {
 		schemas = l.in.Tools.Schemas()
 		// Deferred tools stay in the registry (callable via ExecuteExtraTool) but
 		// their schemas are withheld from the model to save context tokens.
-		if len(l.in.DeferredTools) > 0 {
-			schemas = filterToolSchemas(schemas, l.in.DeferredTools)
+		if hidden := append(append([]string(nil), l.in.DeferredTools...), l.in.AliasTools...); len(hidden) > 0 {
+			schemas = filterToolSchemas(schemas, hidden)
 		}
 	}
 	l.turnCount = 1 // the first model call is turn 1

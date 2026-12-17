@@ -19,6 +19,7 @@ import (
 
 	"antifox/agent"
 	"antifox/db"
+	"antifox/engine/harness"
 	"antifox/engine/llm"
 	"antifox/engine/memory"
 	actool "antifox/engine/tool"
@@ -55,11 +56,14 @@ type Server struct {
 	enrichMu   sync.Mutex
 	enrichJobs map[int64]*enrichJob
 
-	cfgMu     sync.Mutex
-	mainAgent *agent.MainAgent // nil when no LLM provider is configured
-	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
-	llmCfg    agent.Config     // current LLM config (key not exposed)
-	llmOn     bool
+	// policyChangeMu serializes candidate evaluation with runtime/intercept writes,
+	// so concurrent admin requests cannot gate one policy and save another.
+	policyChangeMu sync.Mutex
+	cfgMu          sync.Mutex
+	mainAgent      *agent.MainAgent // nil when no LLM provider is configured
+	chatAgent      *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
+	llmCfg         agent.Config     // current LLM config (key not exposed)
+	llmOn          bool
 
 	// chatBusy guards the per-task main-agent run: the chat handler launches the
 	// agent on the server's background ctx (not the request ctx) and returns
@@ -782,6 +786,23 @@ func (s *Server) Handler() http.Handler {
 	// LLM role assignment (each role maps to a profile)
 	mux.HandleFunc("GET /api/llm/roles", s.pgLLMRoles)
 	mux.HandleFunc("POST /api/llm/roles", s.pgSetLLMRole)
+
+	// runtime safety policy and explainable decisions
+	mux.HandleFunc("GET /api/security/policy", s.secGetRuntimePolicy)
+	mux.HandleFunc("PUT /api/security/policy", s.secSetRuntimePolicy)
+	mux.HandleFunc("GET /api/security/decisions", s.secListDecisions)
+	mux.HandleFunc("GET /api/security/lab/scenarios", s.secListLabScenarios)
+	mux.HandleFunc("POST /api/security/lab/run", s.secRunLab)
+	mux.HandleFunc("GET /api/security/lab/runs", s.secListLabRuns)
+	mux.HandleFunc("GET /api/security/lab/runs/{id}", s.secGetLabRun)
+	mux.HandleFunc("POST /api/security/validation/import", s.secImportValidation)
+	mux.HandleFunc("POST /api/security/gate", s.secRunRegressionGate)
+	mux.HandleFunc("GET /api/security/gate", s.secGetRegressionGate)
+	mux.HandleFunc("GET /api/security/events", s.secListEvents)
+	mux.HandleFunc("GET /api/security/events/verify", s.secVerifyChain)
+	mux.HandleFunc("GET /api/security/events/export", s.secExportEvents)
+	mux.HandleFunc("GET /api/security/events/health", s.secAuditHealth)
+	mux.HandleFunc("GET /api/security/tasks/{id}/timeline", s.secTaskTimeline)
 
 	// intercept-rule management
 	mux.HandleFunc("GET /api/intercept/rules", s.interceptListRules)
@@ -2128,7 +2149,11 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			// agent session shows its work live, like worker/planner.
 			emit := func(rec db.Activity) { s.engine.emitActivity(t, rec) }
 			maTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
-			if _, err := ma.Chat(ctx, maTaskID, s.m.Assets(), t.Store, t.Goal, req.Message, emit, t.Notify); err != nil && ctx.Err() == nil {
+			var maHooks harness.HookRunner
+			if t.Guard != nil {
+				maHooks = t.Guard.Hooks()
+			}
+			if _, err := ma.Chat(ctx, maTaskID, s.m.Assets(), t.Store, t.Goal, req.Message, emit, t.Notify, maHooks); err != nil && ctx.Err() == nil {
 				s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "(main agent error: " + err.Error() + ")"})
 			}
 		}()

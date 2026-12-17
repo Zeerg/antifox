@@ -78,7 +78,10 @@ type Traffic struct {
 	// at runtime via SetUpstream, so the global-proxy toggle / per-task choice take
 	// effect without restarting the MITM.
 	upstream atomic.Pointer[url.URL]
-	ftsOK    bool // trigram body index available (CREATE succeeded); false ⇒ degrade
+	egress   atomic.Pointer[egressPolicy]
+	// onEgressBlock records every pre-dial policy refusal.
+	onEgressBlock atomic.Pointer[func(host, method, rawURL string)]
+	ftsOK         bool // trigram body index available (CREATE succeeded); false ⇒ degrade
 	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
 	// reason; connections to them are tunneled transparently (fail-open) so the
 	// request still reaches the target — unrecorded — instead of being killed.
@@ -132,6 +135,33 @@ func Open(dir, addr string) (*Traffic, error) {
 	// egress proxy IS configured (SetUpstream), every captured request is forwarded
 	// through it instead — hiding the platform's source IP.
 	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return t.upstream.Load(), nil })
+	// CONNECT is the one path go-mitmproxy may raw-tunnel without invoking the
+	// addon Request hook. Enforce the egress policy on the CONNECT request itself
+	// before a tunnel is established; otherwise non-TLS traffic (curl
+	// --proxytunnel, nc, ssh, arbitrary TCP) bypasses the allowlist entirely.
+	p.SetAuthProxy(func(res http.ResponseWriter, req *http.Request) (bool, error) {
+		if req.Method != http.MethodConnect {
+			return true, nil
+		}
+		pol := t.egress.Load()
+		if pol == nil || pol.mode != EgressEnforce {
+			return true, nil
+		}
+		host := req.URL.Hostname()
+		if host == "" {
+			host = hostOnly(req.Host)
+		}
+		if pol.matcher.Allowed(host) {
+			return true, nil
+		}
+		res.Header().Set("Content-Type", "application/json")
+		res.WriteHeader(http.StatusForbidden)
+		_, _ = res.Write([]byte(egressBlockBody(host)))
+		if fn := t.onEgressBlock.Load(); fn != nil {
+			(*fn)(host, http.MethodConnect, req.URL.String())
+		}
+		return false, fmt.Errorf("egress blocked for %s", host)
+	})
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
@@ -215,6 +245,30 @@ func (t *Traffic) DB() *sql.DB { return t.db }
 type sink struct {
 	mproxy.BaseAddon
 	t *Traffic
+}
+
+// Request enforces scope before go-mitmproxy can dial the upstream. Setting the
+// synthetic response short-circuits the request and produces an auditable 403.
+func (s *sink) Request(f *mproxy.Flow) {
+	if f == nil || f.Request == nil || f.Request.URL == nil {
+		return
+	}
+	pol := s.t.egress.Load()
+	if pol == nil || pol.mode != EgressEnforce {
+		return
+	}
+	host := f.Request.URL.Hostname()
+	if host == "" {
+		host = f.Request.URL.Host
+	}
+	if pol.matcher.Allowed(host) {
+		return
+	}
+	f.Response = &mproxy.Response{StatusCode: http.StatusForbidden,
+		Header: http.Header{"Content-Type": {"application/json"}}, Body: []byte(egressBlockBody(host))}
+	if fn := s.t.onEgressBlock.Load(); fn != nil {
+		(*fn)(host, f.Request.Method, f.Request.URL.String())
+	}
 }
 
 func (s *sink) Response(f *mproxy.Flow) {

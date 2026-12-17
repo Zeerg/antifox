@@ -20,6 +20,7 @@ import (
 	"antifox/db"
 	"antifox/engine/permission"
 	actool "antifox/engine/tool"
+	"antifox/engine/toolidentity"
 )
 
 // Custom tool executor (see the custom-tool design doc). tools rows with
@@ -57,6 +58,10 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 	req.Key = strings.TrimSpace(req.Key)
 	if !reToolKey.MatchString(req.Key) {
 		writeErr(w, 400, "key must start lowercase and contain only lowercase letters/digits/underscores")
+		return
+	}
+	if toolidentity.IsReservedAlias(req.Key) {
+		writeErr(w, 400, "key collides with a built-in tool alias; choose a distinct custom name")
 		return
 	}
 	if req.Kind != "command" && req.Kind != "script" && req.Kind != "http" && req.Kind != "shell" {
@@ -272,6 +277,10 @@ func (s *Server) customTools() ([]actool.CoreTool, error) {
 	for _, t := range rows {
 		if t.Kind == "shell" {
 			continue // shell hints are handled by ToolResolve → Bash description
+		}
+		if toolidentity.IsReservedAlias(t.Key) {
+			log.Printf("[custom-tool] skipping %q: name is reserved for a built-in tool", t.Key)
+			continue
 		}
 		out = append(out, s.buildCustomTool(t))
 	}
