@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"antifox/config"
+	"antifox/notify"
 	_ "github.com/jackc/pgx/v5/stdlib" // pgx database/sql driver ("pgx")
 )
 
@@ -35,7 +36,10 @@ func DSN() (dsn, source string, err error) {
 
 // DB wraps the shared *sql.DB. PG handles its own connection pool + concurrency
 // (MVCC), so unlike the old SQLite store there is no process-wide write mutex.
-type DB struct{ *sql.DB }
+type DB struct {
+	*sql.DB
+	notifyKeys *notify.Keyring
+}
 
 // ensureDatabase connects to the postgres system database and creates the target
 // database if it does not exist. dsn must be a postgres:// URL.
@@ -104,7 +108,7 @@ func Open(dsn string) (*DB, error) {
 		sqlDB.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
-	d := &DB{sqlDB}
+	d := &DB{DB: sqlDB}
 	if err := d.seedBuiltins(); err != nil {
 		sqlDB.Exec(`SELECT pg_advisory_unlock(7337741001)`) //nolint:errcheck
 		sqlDB.Close()

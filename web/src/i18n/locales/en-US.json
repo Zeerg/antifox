@@ -1306,6 +1306,7 @@
         "agentFiles": "Agent transcripts, worker long-term memory and other agent working files in the data directory",
         "llmUsage": "LLM usage and wire captures",
         "policyDecisions": "Runtime policy decision telemetry",
+        "notificationEvents": "Notification events and delivery history",
         "labRuns": "Security lab validation runs",
         "securityEvents": "Security behavior telemetry"
       },

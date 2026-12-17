@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -94,6 +95,10 @@ func seedEngagement(t *testing.T, d *DB) {
 	mustExec(t, d, `INSERT INTO security_events(trace_id,span_id,event_type,occurred_at,prev_hash,integrity_hash)
 		VALUES ('trace','span','tool.completed',now(),'prev','integrity')`)
 	mustExec(t, d, `INSERT INTO sec_policy_decisions(tool_name,risk_level,decision) VALUES ('Bash','low','allow')`)
+	mustExec(t, d, `INSERT INTO notification_channels(name,kind,config,filter) VALUES ('test','webhook','{}','{"task_ids":[40],"asset_ids":[20]}')`)
+	mustExec(t, d, `INSERT INTO notification_events(kind,finding_id,snapshot) VALUES ('finding_created',1,'{}')`)
+	mustExec(t, d, `INSERT INTO notification_deliveries(event_id,channel_id)
+		SELECT e.id, c.id FROM notification_events e, notification_channels c LIMIT 1`)
 
 	mustExec(t, d, `INSERT INTO settings(key, value) VALUES ('traffic_capture', 'true')`)
 	mustExec(t, d, `INSERT INTO llm_profiles(name, format, model) VALUES ('p', 'anthropic', 'claude-opus-5-5')`)
@@ -107,7 +112,8 @@ func TestWipeEngagementData(t *testing.T) {
 	seedEngagement(t, d)
 
 	kept := []string{"llm_profiles", "agents", "agent_prompts", "tools", "mcp_servers", "intercept_rules",
-		"report_templates", "report_settings", "audit_logs", "rbac_roles", "rbac_permissions", "agent_triggers", "knowledge_config"}
+		"report_templates", "report_settings", "audit_logs", "rbac_roles", "rbac_permissions", "agent_triggers", "knowledge_config",
+		"notification_channels"}
 	before := map[string]int{}
 	for _, table := range kept {
 		before[table] = countRows(t, d, table)
@@ -180,6 +186,15 @@ func TestWipeEngagementData(t *testing.T) {
 	}
 	if companyID != 1 || expID != 1 || taskID != 1 {
 		t.Errorf("ids after wipe: company=%d exploration=%d task=%d, want 1", companyID, expID, taskID)
+	}
+
+	var scopedFilter string
+	var scopedEnabled bool
+	if err := d.QueryRow(`SELECT filter::text, enabled FROM notification_channels WHERE name='test'`).Scan(&scopedFilter, &scopedEnabled); err != nil {
+		t.Fatal(err)
+	}
+	if scopedEnabled || !strings.Contains(scopedFilter, `"task_ids": []`) || !strings.Contains(scopedFilter, `"asset_ids": []`) {
+		t.Errorf("scoped notification channel was not neutralized: enabled=%v filter=%s", scopedEnabled, scopedFilter)
 	}
 
 	if p, err := d.PendingDataReset(); err != nil || p != nil {

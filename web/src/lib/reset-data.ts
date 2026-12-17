@@ -14,6 +14,8 @@ export interface ResetDataStatus {
     llm_records?: number;
     security_events?: number;
     sec_policy_decisions?: number;
+    notification_events?: number;
+    notification_deliveries?: number;
     sec_lab_runs?: number;
   };
   pending: boolean;

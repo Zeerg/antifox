@@ -49,6 +49,10 @@ export function ResetDataDialog({ open, onOpenChange, status, busy, onConfirm }:
     { label: t("settings.resetData.deleted.llmUsage"), count: (counts?.llm_usage ?? 0) + (counts?.llm_records ?? 0) },
     { label: t("settings.resetData.deleted.securityEvents"), count: counts?.security_events },
     { label: t("settings.resetData.deleted.policyDecisions"), count: counts?.sec_policy_decisions },
+    {
+      label: t("settings.resetData.deleted.notificationEvents"),
+      count: (counts?.notification_events ?? 0) + (counts?.notification_deliveries ?? 0),
+    },
     { label: t("settings.resetData.deleted.labRuns"), count: counts?.sec_lab_runs },
     { label: t("settings.resetData.deleted.knowledge") },
     { label: t("settings.resetData.deleted.traffic") },

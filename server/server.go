@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -220,6 +221,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string) *Serv
 		s.seedOrchestrationTools()    // P2 cross-task orchestration tools seeded into the tools table (agent-bindable)
 		s.seedPythonInterpreter()     // custom script tool: detects the python interpreter at boot and stores it (only when unset)
 		go newScheduler(s).Run(s.ctx) // P3 trigger scheduler (cron/finding/goal events), custom agents only
+		if os.Getenv("ANTIFOX_NOTIFY_BACKGROUND_DISABLED") == "" {
+			go newNotifier(s).Run(s.ctx)
+		}
 		// Fill the tool cache for any enabled MCP that has none yet (notably the
 		// seeded browser MCP on first run). Async so it never blocks startup.
 		go s.discoverEmptyMCPsOnStartup()
@@ -878,6 +882,18 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/security/events/export", s.secExportEvents)
 	mux.HandleFunc("GET /api/security/events/health", s.secAuditHealth)
 	mux.HandleFunc("GET /api/security/tasks/{id}/timeline", s.secTaskTimeline)
+
+	// durable finding notifications; every route is built-in-admin only.
+	mux.HandleFunc("GET /api/notify/meta", s.notifyAdminOnly(s.notifyMeta))
+	mux.HandleFunc("PUT /api/notify/settings", s.notifyAdminOnly(s.notifyUpdateSettings))
+	mux.HandleFunc("POST /api/notify/reseal", s.notifyAdminOnly(s.notifyReseal))
+	mux.HandleFunc("GET /api/notify/channels", s.notifyAdminOnly(s.notifyListChannels))
+	mux.HandleFunc("POST /api/notify/channels", s.notifyAdminOnly(s.notifyCreateChannel))
+	mux.HandleFunc("PUT /api/notify/channels/{id}", s.notifyAdminOnly(s.notifyUpdateChannel))
+	mux.HandleFunc("DELETE /api/notify/channels/{id}", s.notifyAdminOnly(s.notifyDeleteChannel))
+	mux.HandleFunc("POST /api/notify/channels/{id}/test", s.notifyAdminOnly(s.notifyTestChannel))
+	mux.HandleFunc("GET /api/notify/deliveries", s.notifyAdminOnly(s.notifyListDeliveries))
+	mux.HandleFunc("POST /api/notify/deliveries/{id}/retry", s.notifyAdminOnly(s.notifyRetryDelivery))
 
 	// intercept-rule management
 	mux.HandleFunc("GET /api/intercept/rules", s.interceptListRules)
