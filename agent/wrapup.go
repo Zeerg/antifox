@@ -36,15 +36,15 @@ var wrapupDefaults = map[string]string{
 }
 
 // wrapupTurnDefaults: built-in defaults for each agent's wrap-up phase [own] turn
-// budget (admin values >0 override). The worker gets 4 since write-backs may take
-// turns (record_fact/insert_assets); the rest get 5. Unmatched → genericWrapupTurns.
+// budget (admin values >0 override). Ten turns leave room for batched asset/fact/
+// finding write-backs instead of dropping results at budget exhaustion.
 var wrapupTurnDefaults = map[string]int{
-	"worker":    4,
-	"planner":   5,
-	"mainagent": 5,
+	"worker":    10,
+	"planner":   10,
+	"mainagent": 10,
 }
 
-const genericWrapupTurns = 5
+const genericWrapupTurns = 10
 
 const plannerWrapUpDefault = "Your planning turns for this round are nearly exhausted — note this is only [this round] ending; the system will wake you again to keep planning as the situation changes, this is not task termination, so you need not wrap up the whole plan here. Land the conclusions you already worked out this round — don't waste the round — but [do NOT pad intents just for wrap-up] (0 intents this round is still a perfectly normal result): (1) if you've judged exploration directions that [should be dispatched now], submit them in one add_intent batch (don't sit on decided intents); (2) for goals proven met by some finding/fact, call prove_goal to mark met (don't miss any); (3) if you identified a serial exploit chain needing steps, record it with TodoWrite so the next wake-up continues dispatching. Then end the round — no summary text needed."
 

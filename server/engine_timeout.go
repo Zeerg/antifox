@@ -165,7 +165,7 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	for e.inflightCount(t.ID) > 0 {
 		if time.Now().After(hardStop) {
 			log.Printf("[deadline] task %s drain timed out (%s), hard-cancelling in-flight runs", t.ID, settleDrainGrace)
-			e.cancelExec(t.ID)
+			e.cancelExec(t.ID, agent.AbortSettleDrainTimeout)
 			_ = sleepCtx(ctx, 3*time.Second) // give worker branches a moment to store/classify
 			break
 		}
@@ -178,13 +178,15 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	met := e.runFinalPlannerRound(ctx, t)
 
 	// 6. Set terminal status (guarded): met → done(completed); else timeout. If the
-	// normal path already landed done first, the guard (SetTaskStatusGuarded)
-	// refuses to overwrite, preserving completed semantics.
+	// normal path already landed done first, the guard refuses to overwrite it,
+	// preserving completed semantics.
 	status := "timeout"
+	reason := "timeout"
 	if met {
 		status = "done"
+		reason = "goal_met"
 	}
-	won, err := e.m.SetTaskStatusGuarded(t.ID, status)
+	won, err := e.setTaskTerminal(t.ID, status, reason, true)
 	switch {
 	case err != nil:
 		log.Printf("[deadline] task %s failed to set terminal status: %v", t.ID, err)
@@ -222,7 +224,7 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 	if t.Guard != nil {
 		plannerHooks = t.Guard.Hooks()
 	}
-	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, t.drainDone(), emit, plannerHooks)
+	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, t.drainTriggers(), emit, plannerHooks)
 	e.decInflight(t.ID)
 	if err != nil {
 		log.Printf("[deadline] task %s final planning error: %v", t.ID, err)

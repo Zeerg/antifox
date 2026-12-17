@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"antifox/db"
@@ -60,6 +63,8 @@ type Worker struct {
 	// trafficResolver, if set, resolves a finding's reproduction steps to real
 	// recorded traffic exchange ids at record time (host callback). nil = no linkage.
 	trafficResolver func(taskID int64, repro json.RawMessage) json.RawMessage
+	// findingNotifier wakes the owning task's planner mid-run after a durable write.
+	findingNotifier func(taskID, intentID int64, summary string)
 }
 
 // SetRunTimeout configures the per-intent wall-clock budget for the main
@@ -87,6 +92,48 @@ func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, w
 	return &Worker{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, extraTools: extra}
 }
 
+// WorkerSessionID is the stable transcript identity for an intent. Worker pool
+// slot names are reusable and therefore cannot identify a resumable conversation.
+func WorkerSessionID(explorationID, intentID int64) string {
+	return fmt.Sprintf("exp%d-worker-i%d", explorationID, intentID)
+}
+
+const workerChatMarkerPrefix = "<!-- ANTIFOX_WORKER_CHAT:"
+
+func workerChatMarker(requestID string) string {
+	return workerChatMarkerPrefix + requestID + " -->"
+}
+
+func hasWorkerChatMessage(messages []llm.Message, requestID string) bool {
+	marker := workerChatMarker(requestID)
+	for _, message := range messages {
+		if message.Role == llm.RoleUser && strings.Contains(message.Text(), marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// RunDir returns the dedicated per-intent working directory under the shared
+// data/work root. Workers run with this directory as their CWD.
+func RunDir(base string, taskID, intentID int64) string {
+	dir := filepath.Join(base, "tasks", strconv.FormatInt(taskID, 10))
+	if intentID > 0 {
+		dir = filepath.Join(dir, "i"+strconv.FormatInt(intentID, 10))
+	}
+	return dir
+}
+
+// ensureRunDir gives each worker intent a real working directory, rather than
+// relying on prompt-only filename conventions in a shared directory.
+func ensureRunDir(base string, taskID, intentID int64) string {
+	dir := RunDir(base, taskID, intentID)
+	_ = os.MkdirAll(dir, 0o755)
+	return dir
+}
+
+func cmdOutDir(dir string) string { return filepath.Join(dir, "cmd-output") }
+
 // SetProxy configures the recording proxy address that workers route target
 // traffic through, plus the CA cert path WebFetch trusts to verify HTTPS through
 // that MITM proxy. Empty addr disables the hint.
@@ -98,6 +145,11 @@ func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
 // SetTrafficResolver wires the record-time traffic linkage callback (host-provided).
 func (w *Worker) SetTrafficResolver(fn func(taskID int64, repro json.RawMessage) json.RawMessage) {
 	w.trafficResolver = fn
+}
+
+// SetFindingNotifier wires mid-run finding wake-ups through the host task registry.
+func (w *Worker) SetFindingNotifier(fn func(taskID, intentID int64, summary string)) {
+	w.findingNotifier = fn
 }
 
 // proxyEnv builds the Bash-subprocess env that routes child-command HTTP through
@@ -171,13 +223,15 @@ func artifactSpec(workDir string) string {
 	return "\n\n**Artifact output spec**: all intermediate artifacts — scripts, payloads, captured response bodies, temp data — **must be written to the shared working directory " + workDir + "** (this is the CWD shared by all agents; relative paths land here, or use this absolute path) — **do not write to /tmp or any other absolute path**."
 }
 
-// workerArtifactSubdir is the worker-only addendum to artifactSpec: put a run's
-// artifacts under an i<intentID>/ subdir to avoid concurrent name collisions.
-const workerArtifactSubdir = "To avoid name collisions with other works, put this run's artifacts under subdirectory i<intent id>/ (e.g. i123/exploit.py)."
+// workerArtifactSpec points at the intent's pre-created private run directory.
+// The SDK also scopes large-output spill files below this directory.
+func workerArtifactSpec(runDir string) string {
+	return "\n\n**Artifact output spec**: all intermediate artifacts — scripts, payloads, captured response bodies, temp data — **must be written to this intent's dedicated working directory " + runDir + "** (already created; relative paths land here) — **do not write to /tmp or any other absolute path**. This directory is private to the intent, preventing collisions with concurrent workers."
+}
 
-func workerSystem(proxyAddr, workDir string) string {
+func workerSystem(proxyAddr, runDir string) string {
 	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr})
-	return body + workerTrafficBlock(proxyAddr) + artifactSpec(workDir) + workerArtifactSubdir
+	return body + workerTrafficBlock(proxyAddr) + workerArtifactSpec(runDir)
 }
 
 // renderIntentTask formats the claimed intent for the worker's SYSTEM prompt: the
@@ -210,10 +264,25 @@ func renderWorkerGraphOverview(data map[string]any) string {
 // explored but persisted nothing isn't mistaken for done, and the engine can log
 // facts/assets/findings separately instead of lumping them under "facts").
 func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger) (harness.TerminalReason, WriteCounts, error) {
+	return w.execute(ctx, name, taskID, as, ts, intent, hooks, emit, enr, "", "")
+}
+
+// ExecuteWithMessage continues a paused intent with a human-authored turn. The
+// request marker makes model-error retries idempotent in the persisted transcript.
+func (w *Worker) ExecuteWithMessage(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, requestID, message string) (harness.TerminalReason, WriteCounts, error) {
+	return w.execute(ctx, name, taskID, as, ts, intent, hooks, emit, enr, strings.TrimSpace(requestID), strings.TrimSpace(message))
+}
+
+func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, requestID, message string) (harness.TerminalReason, WriteCounts, error) {
 	ctx = llmrec.WithTaskID(ctx, fmt.Sprintf("%d", taskID))
 	tsx := NewToolSet(ts, name)
 	tsx.SetTaskID(taskID)
 	tsx.SetTrafficResolver(w.trafficResolver)
+	if w.findingNotifier != nil {
+		tsx.SetFindingNotifier(func(intentID int64, summary string) {
+			w.findingNotifier(taskID, intentID, summary)
+		})
+	}
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
@@ -232,8 +301,9 @@ func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.
 	// planner putting its situation in system. It lands after the instructions,
 	// before the deferred block. The global situation (graphOverviewData) is included
 	// too, but only for awareness; the intent sits last, in the most prominent spot.
+	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
-	system, boundary := deferredSystem(workerSystem(w.proxyAddr, w.workDir)+overview+renderIntentTask(intent), def)
+	system, boundary := deferredSystem(workerSystem(w.proxyAddr, runDir)+overview+renderIntentTask(intent), def)
 	// The task-level deadline (injected via ctx) clamps this run's wall-clock budget and selects the wrap-up text (see taskclock.go).
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
@@ -264,7 +334,7 @@ func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.
 		WebSearchProxy:     w.webSearch.Proxy,
 		// Bash subcommands' HTTP defaults to the recording proxy + trusts its CA (no -x/-k needed).
 		BashEnv:    proxyEnv(w.proxyAddr, w.proxyCACert),
-		WorkingDir: w.workDir,
+		WorkingDir: runDir,
 		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
 		// Wall-clock budget, judged at turn boundaries (never interrupts mid-action);
 		// 0 = unlimited. With a task-level deadline, clamped to min(own budget, time to
@@ -278,7 +348,7 @@ func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.
 		Settlement: settle,
 		// large tool output spills to cmd-output/ with a head + pointer (SDK tool.Capture);
 		// full output preserved on disk. Truncation limit uses the SDK default (30000 chars).
-		ToolOutputDir: filepath.Join(w.workDir, "cmd-output"),
+		ToolOutputDir: cmdOutDir(runDir),
 		Compaction:    compactionConfig(w.window), // long tool-heavy runs stay within the window
 		Todos:         actool.NewTodoStore(),      // session-scoped scratch todos (TodoWrite), planning only, dropped on exit
 	}
@@ -290,7 +360,7 @@ func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	if w.tx != nil { // persist raw LLM conversation; one file per worked intent
 		opts.Transcript = w.tx
-		opts.SessionID = fmt.Sprintf("exp%d-worker-i%d", ts.ID(), intent.ID)
+		opts.SessionID = WorkerSessionID(ts.ID(), intent.ID)
 	}
 	intentID := intent.ID
 	emitWrap := func(r db.Activity) {
@@ -304,6 +374,32 @@ func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.
 
 	s := agentcore.NewSession(opts)
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
+	// A deterministic session id makes every retry, task resume, process restart,
+	// and paused-intent continuation reload the same full-fidelity conversation.
+	// A corrupt transcript is an error, not permission to repeat completed work.
+	alreadyRecorded := false
+	if w.tx != nil {
+		if err := s.Resume(opts.SessionID); err != nil {
+			return harness.ReasonModelError, tsx.Writes(), fmt.Errorf("resume worker transcript %s: %w", opts.SessionID, err)
+		}
+		alreadyRecorded = requestID != "" && hasWorkerChatMessage(s.Messages(), requestID)
+		if len(s.Messages()) > 0 {
+			seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
+			input = "Continue executing the same intent from the prior transcript. Do not repeat completed tool calls or re-record existing facts, assets, or findings; inspect the prior results and perform only the remaining work."
+		}
+	}
+	if message != "" {
+		switch {
+		case alreadyRecorded:
+			input = "Continue from the prior human instruction in the transcript. Do not repeat work already completed for that instruction or for the original intent."
+		case len(s.Messages()) > 0:
+			input = workerChatMarker(requestID) + "\n[Human instruction for this paused intent]\n" + message +
+				"\n\nFollow this instruction now, then decide from the existing context whether any original intent work remains. Do not repeat completed work."
+		default:
+			input += "\n\n" + workerChatMarker(requestID) + "\n[Human instruction for this intent]\n" + message +
+				"\n\nPrioritize this instruction within the intent boundary."
+		}
+	}
 
 	// Budgets + settlement are owned by the SDK (MaxTurns/MaxDuration + Settlement):
 	// on hit it runs a wrap-up turn and finishes with ReasonMaxTurns/ReasonTimeout.
@@ -316,7 +412,7 @@ func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.
 	runCtx := ctx
 	if maxDur > 0 {
 		var runCancel context.CancelFunc
-		runCtx, runCancel = context.WithTimeout(ctx, maxDur+settleHardGrace)
+		runCtx, runCancel = context.WithTimeoutCause(ctx, maxDur+settleHardGrace, AbortRunHardTimeout)
 		defer runCancel()
 	}
 	runCtx = intercept.WithReviewContext(runCtx, w.workDir, intercept.ReviewBackground{})

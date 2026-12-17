@@ -2,7 +2,9 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"time"
 
 	"antifox/db"
 	"antifox/engine/agentcore"
@@ -10,6 +12,80 @@ import (
 	"antifox/engine/llm"
 	"antifox/intercept"
 )
+
+// RunAttemptContext identifies one execution attempt within a durable intent
+// run so intermediate retry attempts can be recorded without looking like the
+// final result row.
+type RunAttemptContext struct {
+	Attempt     int
+	MaxAttempts int
+	RunID       int64
+	Generation  int64
+}
+
+type runAttemptKey struct{}
+
+// WithRunAttempt attaches attempt/run metadata to the context consumed by
+// captureRunSession. Attempts beyond MaxAttempts are final attempts.
+func WithRunAttempt(ctx context.Context, info RunAttemptContext) context.Context {
+	if info.Attempt <= 0 {
+		info.Attempt = 1
+	}
+	if info.MaxAttempts <= 0 {
+		info.MaxAttempts = info.Attempt
+	}
+	return context.WithValue(ctx, runAttemptKey{}, info)
+}
+
+func runAttemptFrom(ctx context.Context) (RunAttemptContext, bool) {
+	if ctx == nil {
+		return RunAttemptContext{}, false
+	}
+	info, ok := ctx.Value(runAttemptKey{}).(RunAttemptContext)
+	return info, ok
+}
+
+// intermediateModelErrorAttempt reports whether a model_error terminal event is
+// a retryable intermediate attempt. Such attempts must be persisted as an
+// "attempt" activity, not as a final "result" row.
+func intermediateModelErrorAttempt(ctx context.Context, term *harness.Terminal) (RunAttemptContext, bool) {
+	if term == nil || term.Reason != harness.ReasonModelError {
+		return RunAttemptContext{}, false
+	}
+	info, ok := runAttemptFrom(ctx)
+	if !ok || info.Attempt <= 0 || info.MaxAttempts <= 0 || info.Attempt >= info.MaxAttempts {
+		return RunAttemptContext{}, false
+	}
+	return info, true
+}
+
+func modelErrorAttemptActivity(term *harness.Terminal, info RunAttemptContext) db.Activity {
+	msg := "model_error"
+	if term != nil && term.Err != nil {
+		msg = term.Err.Error()
+	}
+	summary := fmt.Sprintf("attempt %d/%d (run %d) model_error: %s",
+		info.Attempt, info.MaxAttempts, info.RunID, firstLine(msg, 200))
+	var b strings.Builder
+	fmt.Fprintf(&b, "- **Attempt**: %d/%d\n", info.Attempt, info.MaxAttempts)
+	fmt.Fprintf(&b, "- **Run**: #%d (generation %d)\n", info.RunID, info.Generation)
+	b.WriteString("- **Terminal reason**: `model_error`\n")
+	fmt.Fprintf(&b, "- **Error**: `%s`\n", msg)
+	if term != nil && strings.TrimSpace(term.Text) != "" {
+		b.WriteString("- **Partial output before retry**:\n\n")
+		b.WriteString(term.Text)
+		b.WriteString("\n")
+	}
+	out := db.Activity{Kind: "attempt", IsError: true, Summary: firstLine(summary, 400), Detail: b.String()}
+	if term != nil {
+		u := term.Usage
+		out.InputTokens = &u.InputTokens
+		out.OutputTokens = &u.OutputTokens
+		out.CacheReadTokens = &u.CacheReadTokens
+		out.CacheWriteTokens = &u.CacheWriteTokens
+	}
+	return out
+}
 
 // captureRun drives one agent turn-to-completion over Session.Prompt and emits a
 // coalesced ActivityRecord per execution step (tool_use / tool_result / text /
@@ -44,6 +120,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 		}
 	}
 	toolNames := map[string]string{} // tool_use id -> name, to label results
+	lastTool := &runTrace{startedAt: time.Now()}
 
 	var tbuf strings.Builder
 	var tkind string
@@ -75,8 +152,9 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 	for ev, err := range s.Prompt(ctx, input) {
 		if err != nil {
 			flush()
-			if ctx.Err() != nil { // ctx cancelled = manual stop, not a failure
-				rec(db.Activity{Kind: "result", Summary: "(run manually stopped)"})
+			if ctx.Err() != nil { // engine/user cancellation, not a provider failure
+				sum, detail := terminalText(ctx, &harness.Terminal{Reason: reason, Err: ctx.Err()}, lastTool)
+				rec(db.Activity{Kind: "result", Summary: firstLine(sum, 400), Detail: detail})
 				return finalText, reason, ctx.Err()
 			}
 			rec(db.Activity{Kind: "result", IsError: true, Summary: "execution error: " + err.Error(), Detail: err.Error()})
@@ -91,6 +169,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			toolNames[ev.ToolUse.ID] = ev.ToolUse.Name
 			auditTrace.Start(ev.ToolUse.ID, ev.ToolUse.Name, ev.ToolUse.Input)
 			in := string(ev.ToolUse.Input)
+			lastTool.start(ev.ToolUse.ID, ev.ToolUse.Name, in)
 			rec(db.Activity{Kind: "tool_use", Tool: ev.ToolUse.Name, ToolUseID: ev.ToolUse.ID,
 				Summary: ev.ToolUse.Name + " " + firstLine(in, 200), Detail: in})
 		case harness.KindToolResult:
@@ -99,6 +178,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			}
 			flush()
 			out := blocksText(ev.ToolResult.Content)
+			lastTool.done(ev.ToolResult.ToolUseID)
 			auditTrace.Complete(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError)
 			rec(db.Activity{Kind: "tool_result", Tool: toolNames[ev.ToolResult.ToolUseID], ToolUseID: ev.ToolResult.ToolUseID,
 				IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out})
@@ -128,25 +208,20 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 					tkind = ""
 				}
 				flush() // flush any trailing thinking / non-final text
-				sum := ev.Terminal.Text
-				if sum == "" {
-					switch ev.Terminal.Reason {
-					case harness.ReasonAbortedTools, harness.ReasonAbortedStreaming:
-						// interruption (task paused / worker killed / backend restart),
-						// not a real completion — the intent is re-queued (open) or
-						// stopped, so the session icon reflects that, not this run.
-						sum = "(run interrupted: task paused / terminated / restarted; incomplete)"
-					case harness.ReasonTimeout, harness.ReasonMaxTurns:
-						// budget hit → settlement ran (facts/assets were written back);
-						// only the trailing text summary is missing, not a failure.
-						sum = "(run budget reached, wrap-up wrote back facts; no text summary this run, terminal: " + string(ev.Terminal.Reason) + ")"
-					default:
-						sum = "(no summary, terminal: " + string(ev.Terminal.Reason) + ")"
+				if info, ok := intermediateModelErrorAttempt(ctx, ev.Terminal); ok {
+					rec(modelErrorAttemptActivity(ev.Terminal, info))
+					if ev.Terminal.Err != nil {
+						rerr = ev.Terminal.Err
 					}
+					continue
 				}
-				u := ev.Terminal.Usage // cumulative token usage for this session
+				sum, detail := ev.Terminal.Text, ev.Terminal.Text
+				if sum == "" || ev.Terminal.Reason == harness.ReasonAbortedTools || ev.Terminal.Reason == harness.ReasonAbortedStreaming {
+					sum, detail = terminalText(ctx, ev.Terminal, lastTool)
+				}
+				u := ev.Terminal.Usage // cumulative token usage for this run
 				rec(db.Activity{Kind: "result", IsError: ev.Terminal.Err != nil,
-					Summary: firstLine(sum, 400), Detail: sum,
+					Summary: firstLine(sum, 400), Detail: detail,
 					InputTokens: &u.InputTokens, OutputTokens: &u.OutputTokens,
 					CacheReadTokens: &u.CacheReadTokens, CacheWriteTokens: &u.CacheWriteTokens})
 				if ev.Terminal.Err != nil {

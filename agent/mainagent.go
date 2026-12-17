@@ -29,6 +29,8 @@ type MainAgent struct {
 	proxyCACert string            // recording proxy's CA cert path (HTTPS verify)
 	webSearch   WebSearchOpts     // web_search tool backend selection (off by default)
 	workDir     string            // shared work dir (surfaced in prompt as artifact-output target)
+	// hintNotifier routes durable human hints into the owning task's rich triggers.
+	hintNotifier func(taskID int64, texts []string)
 }
 
 func NewMainAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *MainAgent {
@@ -41,6 +43,11 @@ func (m *MainAgent) SetProxy(addr, caCert string) { m.proxyAddr, m.proxyCACert =
 
 // SetWebSearch selects the web_search backend for the main agent (off by default).
 func (m *MainAgent) SetWebSearch(o WebSearchOpts) { m.webSearch = o }
+
+// SetHintNotifier wires rich hint events through the host task registry.
+func (m *MainAgent) SetHintNotifier(fn func(taskID int64, texts []string)) {
+	m.hintNotifier = fn
+}
 
 // mainAgentDefaultTmpl is the built-in EDITABLE body (section [A]) of the main
 // agent prompt, seeded into agent_prompts. Goal is a {{.Goal}} template var; the
@@ -75,7 +82,10 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, as *db.AssetStore, t
 		tsx.SetAssetStore(as, as.Companies())
 	}
 	tsx.SetTaskID(taskID)
-	tsx.SetNotify(notify) // add_hint wakes this task's planner (debounced)
+	tsx.SetNotify(notify) // legacy fallback when no rich hint notifier is installed
+	if m.hintNotifier != nil {
+		tsx.SetHintNotifier(func(texts []string) { m.hintNotifier(taskID, texts) })
+	}
 	// domain tools + base default toolset (Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash)
 	base := append(tsx.MainAgentTools(), actool.DefaultTools()...)
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
@@ -103,7 +113,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, as *db.AssetStore, t
 		MaxTurns:           m.maxTurns,                           // 0 = unlimited (configurable in agent management)
 		Compaction:         compactionConfig(m.window),           // long chats stay within the window
 		Todos:              actool.NewTodoStore(),                // session-scoped scratch todos (TodoWrite), planning only, dropped on exit
-		// Hitting the step budget → the SDK runs wrap-up: output a one-line progress summary to the user. Prompt and wrap-up rounds are editable in the admin UI (default 5 rounds).
+		// Hitting the step budget → the SDK runs wrap-up: output a one-line progress summary to the user. Prompt and wrap-up rounds are editable in the admin UI (default 10 rounds).
 		Settlement: wrapupSettlement("mainagent", nil),
 	}
 	if len(hookRunners) > 0 && hookRunners[0] != nil {

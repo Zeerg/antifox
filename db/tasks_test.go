@@ -27,6 +27,16 @@ func TestTaskLifecycleAndDeleteCascade(t *testing.T) {
 	if err != nil || got == nil || !got.Paused {
 		t.Fatalf("paused not persisted: %+v err=%v", got, err)
 	}
+	if got.PlanHeartbeatSeconds != 0 {
+		t.Fatalf("heartbeat should default to disabled: %+v", got)
+	}
+	if err := d.SetPlanHeartbeatSeconds(tk.ID, 1); err != nil {
+		t.Fatal(err)
+	}
+	got, err = d.GetTask(tk.ID)
+	if err != nil || got.PlanHeartbeatSeconds != MinPlanHeartbeatSeconds {
+		t.Fatalf("heartbeat floor not persisted: %+v err=%v", got, err)
+	}
 
 	// list contains it
 	list, _ := d.ListTasks()

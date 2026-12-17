@@ -144,22 +144,81 @@ CREATE TABLE IF NOT EXISTS exploration_nodes (
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     completed_at   TIMESTAMPTZ,
+    delete_reason  TEXT NOT NULL DEFAULT '',
     CONSTRAINT ck_node_kind CHECK (kind IN ('begin','goal','intent','fact','finding','hint')),
     CONSTRAINT ck_node_state CHECK (
         (kind='begin'   AND state IN ('open')) OR
-        (kind='intent'  AND state IN ('open','running','done','blocked','exhausted','stopped')) OR
+        (kind='intent'  AND state IN ('open','running','paused','deleting','done','blocked','exhausted','stopped','deleted')) OR
         (kind='goal'    AND state IN ('open','met','abandoned')) OR
         (kind='fact'    AND state IN ('confirmed','dismissed','origin')) OR
         (kind='finding' AND state IN ('confirmed','dismissed')) OR
         (kind='hint'    AND state IN ('active','consumed'))
     )
 );
+ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS content_version INT NOT NULL DEFAULT 0;
+ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS delete_reason TEXT NOT NULL DEFAULT '';
+-- Durable execution bookkeeping for worker claims (mirrors the active intent_runs row).
+ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
+ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMPTZ;
+ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS attempt_count INT NOT NULL DEFAULT 0;
+-- Existing installations predate paused/deleting/deleted intents, so widen the
+-- state check in place.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid='exploration_nodes'::regclass
+          AND conname='ck_node_state'
+          AND (pg_get_constraintdef(oid) NOT LIKE '%paused%'
+            OR pg_get_constraintdef(oid) NOT LIKE '%deleted%'
+            OR pg_get_constraintdef(oid) NOT LIKE '%deleting%')
+    ) THEN
+        ALTER TABLE exploration_nodes DROP CONSTRAINT ck_node_state;
+        ALTER TABLE exploration_nodes ADD CONSTRAINT ck_node_state CHECK (
+            (kind='begin'   AND state IN ('open')) OR
+            (kind='intent'  AND state IN ('open','running','paused','deleting','done','blocked','exhausted','stopped','deleted')) OR
+            (kind='goal'    AND state IN ('open','met','abandoned')) OR
+            (kind='fact'    AND state IN ('confirmed','dismissed','origin')) OR
+            (kind='finding' AND state IN ('confirmed','dismissed')) OR
+            (kind='hint'    AND state IN ('active','consumed'))
+        );
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_expnodes_part     ON exploration_nodes(exploration_id, kind);
 CREATE INDEX IF NOT EXISTS idx_expnodes_frontier ON exploration_nodes(exploration_id, priority DESC)
     WHERE kind='intent' AND state='open';
 DROP TRIGGER IF EXISTS trg_expnodes_upd ON exploration_nodes;
 CREATE TRIGGER trg_expnodes_upd BEFORE UPDATE ON exploration_nodes
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- Durable execution journal for claimed intents. Exactly one run per intent may
+-- be running at a time; settled rows are kept as history for auditing/retries.
+-- intent_id intentionally has no FK so the journal survives node-only retention
+-- rules and does not block engagement TRUNCATE; exploration deletion cascades it.
+CREATE TABLE IF NOT EXISTS intent_runs (
+    id                BIGSERIAL PRIMARY KEY,
+    exploration_id    BIGINT NOT NULL REFERENCES explorations(id) ON DELETE CASCADE,
+    intent_id         BIGINT NOT NULL,
+    owner             TEXT NOT NULL DEFAULT '',
+    instance_id       TEXT NOT NULL DEFAULT '',
+    attempt           INT NOT NULL DEFAULT 0,
+    generation        BIGINT NOT NULL DEFAULT 0,
+    state             TEXT NOT NULL DEFAULT 'running'
+                          CHECK (state IN ('running','finished','interrupted','abandoned')),
+    end_code          TEXT NOT NULL DEFAULT '',
+    started_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_activity_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    lease_expires_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    ended_at          TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_intent_runs_active
+    ON intent_runs(intent_id) WHERE state='running';
+CREATE INDEX IF NOT EXISTS idx_intent_runs_intent ON intent_runs(intent_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_intent_runs_exploration ON intent_runs(exploration_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_intent_runs_instance_running
+    ON intent_runs(instance_id) WHERE state='running';
+CREATE INDEX IF NOT EXISTS idx_intent_runs_lease_running
+    ON intent_runs(lease_expires_at) WHERE state='running';
 
 CREATE TABLE IF NOT EXISTS exploration_edges (
     exploration_id BIGINT NOT NULL REFERENCES explorations(id) ON DELETE CASCADE,
@@ -308,7 +367,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     exploration_id BIGINT NOT NULL UNIQUE
                      REFERENCES explorations(id) ON DELETE RESTRICT,
     status         TEXT NOT NULL DEFAULT 'created'
-                     CHECK (status IN ('created','running','paused','done','failed','timeout')),
+                     CHECK (status IN ('created','running','paused','interrupted','awaiting_acknowledgement','done','failed','timeout')),
     paused         BOOLEAN NOT NULL DEFAULT false,
     llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL,
     company_id     BIGINT REFERENCES companies(id) ON DELETE SET NULL,
@@ -318,6 +377,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     deadline_at    TIMESTAMPTZ,
     deleted_at     TIMESTAMPTZ,
     completed_at   TIMESTAMPTZ,
+    started_at     TIMESTAMPTZ,
+    heartbeat_at   TIMESTAMPTZ,
+    run_token      TEXT NOT NULL DEFAULT '',
+    lifecycle_reason TEXT NOT NULL DEFAULT '',
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -325,6 +388,31 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';  -- ad
 -- task egress proxy choice: '' = follow global (use the global proxy if configured) | 'direct' = force direct | 'proxy' = use global proxy.
 -- the MITM upstream is set from this when the task runs/activates (hides the source IP).
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS egress TEXT NOT NULL DEFAULT '';
+-- Optional planner heartbeat. Zero disables timer-driven planning; edge-triggered
+-- planning remains active. Positive values are normalized by the DB setter.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 0;
+-- Truthful task lifecycle bookkeeping. run_token fences late writers from old runs.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS run_token TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS lifecycle_reason TEXT NOT NULL DEFAULT '';
+-- Existing installations have an inline CHECK that predates interrupted/
+-- awaiting_acknowledgement; widen only that constraint in place.
+DO $$
+DECLARE cname text;
+BEGIN
+    SELECT conname INTO cname
+    FROM pg_constraint
+    WHERE conrelid='tasks'::regclass AND contype='c'
+      AND pg_get_constraintdef(oid) LIKE '%status%'
+      AND (pg_get_constraintdef(oid) NOT LIKE '%interrupted%'
+        OR pg_get_constraintdef(oid) NOT LIKE '%awaiting_acknowledgement%');
+    IF cname IS NOT NULL THEN
+        EXECUTE 'ALTER TABLE tasks DROP CONSTRAINT ' || quote_ident(cname);
+        ALTER TABLE tasks ADD CONSTRAINT ck_tasks_status
+            CHECK (status IN ('created','running','paused','interrupted','awaiting_acknowledgement','done','failed','timeout'));
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_tasks_alive  ON tasks(created_at DESC) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)          WHERE deleted_at IS NULL;
 DROP TRIGGER IF EXISTS trg_tasks_upd ON tasks;

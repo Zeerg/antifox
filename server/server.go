@@ -242,12 +242,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string) *Serv
 	// reload tasks persisted on disk so the task list survives a restart, and
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
-		// clear stale 'running' intents from a prior crash/restart (no live worker
-		// owns them) so they re-claim instead of spinning forever in the UI.
-		if n, _ := t.Store.ResetRunningIntents(); n > 0 {
-			log.Printf("[engine] task %s reset %d leftover running intents to open", t.ID, n)
-		}
-		if t.Paused {
+		if t.isPaused() {
 			s.engine.Pause(t.ID)
 		}
 		// Task-level timeout: start a deadline coordinator for every non-terminal task
@@ -263,7 +258,33 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string) *Serv
 	if t := m.ActiveTask(); t != nil {
 		s.engine.Run(ctx, t)
 	}
+	// Journal-aware durable recovery: only expired leases are interrupted and
+	// requeued, orphaned running intents without a live lease are recovered, live
+	// leases owned by another instance are left alone, and paused or terminal
+	// tasks are never activated. A single periodic loop handles runs left by
+	// crashed workers after boot.
+	if m.pg != nil {
+		if _, err := s.engine.RecoverExpiredRuns(ctx, time.Now()); err != nil {
+			log.Printf("[engine] boot run recovery failed: %v", err)
+		}
+		s.engine.startRecoveryLoop(ctx)
+	}
 	return s
+}
+
+// Engine exposes the exploration engine (used by main for graceful shutdown).
+func (s *Server) Engine() *Engine {
+	if s == nil {
+		return nil
+	}
+	return s.engine
+}
+
+// Shutdown gracefully stops the engine's active runs and waits for drain.
+func (s *Server) Shutdown(ctx context.Context) {
+	if s != nil && s.engine != nil {
+		s.engine.Shutdown(ctx)
+	}
 }
 
 // agentMaxTurns returns the configured max_turns for an agent key (0 = unlimited,
@@ -400,6 +421,11 @@ func (s *Server) buildPlannerWorker(prov llm.Provider, cfg agent.Config) (*agent
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	wk.SetTrafficResolver(s.resolveFindingTraffic) // record-time: resolve finding steps → traffic exchange ids
+	wk.SetFindingNotifier(func(taskID, intentID int64, summary string) {
+		if task, ok := s.m.Task(strconv.FormatInt(taskID, 10)); ok {
+			task.NotifyFinding(intentID, summary)
+		}
+	})
 	wk.SetMemory(memory.NewStore(filepath.Join(s.m.dir, "memory")))
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	pl := agent.NewPlanner(plProv, plCfg.Model, s.m.dir, tx, plCfg.CompactionWindow(), s.agentMaxTurns("planner"))
@@ -444,6 +470,11 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	s.mainAgent = agent.NewMainAgent(maProv, maCfg.Model, s.m.dir, tx, maCfg.CompactionWindow(), s.agentMaxTurns("mainagent"))
 	s.mainAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert()) // WebFetch through the recording proxy
 	s.mainAgent.SetWebSearch(s.webSearchFor("mainagent"))
+	s.mainAgent.SetHintNotifier(func(taskID int64, texts []string) {
+		if task, ok := s.m.Task(strconv.FormatInt(taskID, 10)); ok {
+			task.NotifyHint(texts)
+		}
+	})
 	// chat agent serves MANY custom agents by key → it holds the GLOBAL opts
 	// (backend/key) and gates Enabled per-conversation-agent at Chat time. Conversations always use the active profile.
 	s.chatAgent = agent.NewChatAgent(prov, cfg.Model, s.m.dir, tx, win) // chat page runner
@@ -622,6 +653,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks", s.createTask)
 	mux.HandleFunc("GET /api/tasks/{id}", s.getTask)
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.control)
+	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/control", s.controlIntent)
+	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/messages", s.sendWorkerMessage)
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.editTask)
 	mux.HandleFunc("POST /api/active", s.setActive)
 
@@ -946,27 +979,68 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
+// deriveTaskStatusWithPersisted maps persisted lifecycle states explicitly
+// instead of inferring running/created from engine.Started. Persisted
+// interrupted/awaiting_acknowledgement/terminal/paused states always win; only
+// created/empty rows fall back to live runtime state (an unstarted created task
+// stays created).
+func (s *Server) deriveTaskStatusWithPersisted(t *Task, pt *db.Task) string {
+	if t == nil {
+		return "created"
+	}
+	persistedStatus := strings.TrimSpace(t.Status)
+	paused := t.isPaused() || s.engine.IsPaused(t.ID)
+	if pt != nil {
+		persistedStatus = strings.TrimSpace(pt.Status)
+		paused = pt.Paused || paused
+	}
+	switch persistedStatus {
+	case "done", "failed", "timeout", "interrupted", "awaiting_acknowledgement":
+		return persistedStatus
+	case "paused":
+		return "paused"
+	case "running":
+		if paused {
+			return "paused"
+		}
+		return "running"
+	}
+	if paused {
+		return "paused"
+	}
+	if s.engine.Ready() && s.engine.Started(t.ID) {
+		return "running"
+	}
+	return "created"
+}
+
+func (s *Server) deriveTaskStatus(t *Task) string {
+	return s.deriveTaskStatusWithPersisted(t, nil)
+}
+
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	active := ""
 	if t := s.m.ActiveTask(); t != nil {
 		active = t.ID
 	}
 	list := s.m.List()
+	persisted := map[string]*db.Task{}
+	if pts, err := s.m.PG().ListTasks(); err == nil {
+		for _, pt := range pts {
+			if pt != nil {
+				persisted[strconv.FormatInt(pt.ID, 10)] = pt
+			}
+		}
+	}
 	toks, _ := s.m.PG().TokenTotalsAll()      // whole-task token totals, one query for all tasks
 	lastAct, _ := s.m.PG().LastActivityAll()  // persisted last-activity per task, one query
 	goalCounts, _ := s.m.PG().GoalCountsAll() // goal progress per exploration, one query
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
-		status := "created"
-		switch {
-		case isTerminalStatus(t.Status): // persisted terminal status wins (done/failed/timeout)
-			status = t.Status
-		case t.Paused || s.engine.IsPaused(t.ID):
-			status = "paused"
-		case s.engine.Ready() && s.engine.Started(t.ID):
-			status = "running"
-		}
+		pt := persisted[t.ID]
+		status := s.deriveTaskStatusWithPersisted(t, pt)
 		dto := taskDTO(t, status)
+		dto.applyPersistedTask(pt)
 		dto.Tokens = tokenTotalDTO(toks[t.ExpID])
 		// prefer the live in-memory heartbeat (fresher) and fall back to the
 		// persisted max activity time (survives restarts) for run-duration display.
@@ -1003,12 +1077,13 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 
 // control pauses/resumes a task's autonomous execution (planner + workers).
 type editTaskReq struct {
-	Name           string `json:"name"`
-	Description    string `json:"description"`
-	Goal           string `json:"goal"`
-	TimeoutSeconds int    `json:"timeout_seconds"`
-	LLMProfileID   *int64 `json:"llm_profile_id,omitempty"`
-	Egress         string `json:"egress"`
+	Name                 string `json:"name"`
+	Description          string `json:"description"`
+	Goal                 string `json:"goal"`
+	TimeoutSeconds       int    `json:"timeout_seconds"`
+	LLMProfileID         *int64 `json:"llm_profile_id,omitempty"`
+	Egress               string `json:"egress"`
+	PlanHeartbeatSeconds *int   `json:"plan_heartbeat_seconds,omitempty"`
 }
 
 // editTask edits a task's fields in place (no delete-recreate). name/timeout/LLM take effect
@@ -1039,6 +1114,12 @@ func (s *Server) editTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	if req.PlanHeartbeatSeconds != nil {
+		if err := s.m.SetPlanHeartbeatSeconds(t.ID, *req.PlanHeartbeatSeconds); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
 	log.Printf("[task] #%s edited", t.ID)
 	writeJSON(w, 200, map[string]any{"id": t.ID, "ok": true})
 }
@@ -1061,14 +1142,22 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		s.engine.Pause(t.ID)
 	case "resume":
 		s.engine.Run(s.ctx, t) // ensure loops are alive, then un-pause + nudge
-		s.engine.Resume(t)
+		s.engine.Resume(t)     // also persists the unpaused state under quarantineMu
+		log.Printf("[task] #%s resumed", t.ID)
+		writeJSON(w, 200, map[string]any{"id": t.ID, "paused": false})
+		return
 	case "rerun":
-		// continue run: reactivate a stopped/finished task (reset to non-terminal + clear the run clock), keep the exploration graph, keep running.
-		if err := s.m.ReactivateTask(t.ID); err != nil {
+		// Serialize the full DB + in-memory reactivation with quarantine.
+		s.engine.quarantineMu.Lock()
+		err := s.m.ReactivateTask(t.ID)
+		if err == nil {
+			s.engine.Rerun(s.ctx, t)
+		}
+		s.engine.quarantineMu.Unlock()
+		if err != nil {
 			writeErr(w, 500, "reactivate: "+err.Error())
 			return
 		}
-		s.engine.Rerun(s.ctx, t)
 		log.Printf("[task] #%s continuing (re-run)", t.ID)
 		writeJSON(w, 200, map[string]any{"id": t.ID, "paused": false, "status": "running"})
 		return
@@ -1077,7 +1166,7 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	paused := s.engine.IsPaused(t.ID)
-	t.Paused = paused                                       // keep the in-memory task (shown in /api/tasks) in sync
+	t.setPaused(paused)                                     // keep the in-memory task (shown in /api/tasks) in sync
 	if err := s.m.SetTaskPaused(t.ID, paused); err != nil { // persist (survives restart)
 		log.Printf("[control] persist paused %s: %v", t.ID, err)
 	}
@@ -1202,12 +1291,13 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 }
 
 type createTaskReq struct {
-	Name           string `json:"name"` // short task name/goal (optional)
-	Description    string `json:"description"`
-	Goal           string `json:"goal"`
-	LLMProfileID   *int64 `json:"llm_profile_id,omitempty"` // LLM profile to run this task on; omitted/null = the active profile
-	TimeoutSeconds int    `json:"timeout_seconds"`          // task-level timeout (seconds); 0/omitted = unlimited
-	Egress         string `json:"egress"`                   // egress proxy: '' = follow global | 'direct' = direct | 'proxy' = use global proxy
+	Name                 string `json:"name"` // short task name/goal (optional)
+	Description          string `json:"description"`
+	Goal                 string `json:"goal"`
+	LLMProfileID         *int64 `json:"llm_profile_id,omitempty"` // LLM profile to run this task on; omitted/null = the active profile
+	TimeoutSeconds       int    `json:"timeout_seconds"`          // task-level timeout (seconds); 0/omitted = unlimited
+	Egress               string `json:"egress"`                   // egress proxy: '' = follow global | 'direct' = direct | 'proxy' = use global proxy
+	PlanHeartbeatSeconds int    `json:"plan_heartbeat_seconds"`   // 0/omitted = heartbeat disabled
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -1234,6 +1324,12 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	if req.PlanHeartbeatSeconds != 0 {
+		if err := s.m.SetPlanHeartbeatSeconds(t.ID, req.PlanHeartbeatSeconds); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
 	}
 	log.Printf("[task] new task #%s «%s» goal: %s", t.ID, req.Description, req.Goal)
 	// seed initial asset(s) from goal/description so the event-driven loop has a root.
@@ -1367,10 +1463,16 @@ func (s *Server) seed(t *Task, text string) {
 }
 
 func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
-	t, ok := s.m.Task(r.PathValue("id"))
+	id := r.PathValue("id")
+	t, ok := s.m.Task(id)
 	if !ok {
 		writeErr(w, 404, "task not found")
 		return
+	}
+	// Refresh persisted lifecycle fields so the single-task API reports
+	// interrupted/terminal states truthfully without a reload.
+	if refreshed := s.m.SyncTaskHandleFromPG(id); refreshed != nil {
+		t = refreshed
 	}
 	writeJSON(w, 200, t)
 }
