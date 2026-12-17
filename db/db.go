@@ -292,40 +292,60 @@ CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_model ON knowledge_chunks(embed_
 }
 
 // builtinSkillVisibility maps a shipped skill's directory name → the built-in
-// agent keys that should see it by default. The skill FILES themselves live on the
-// filesystem (SkillDir, loaded by the engine at runtime); DB only carries this visibility
-// binding. Skills omitted here (e.g. playwright-cli, scopesentry) ship invisible by
-// default — the user turns them on per-agent when needed. scopesentry additionally
-// declares `mcps: ScopeSentry`, which only takes effect once it's made visible and
-// that MCP is enabled/configured.
-var builtinSkillVisibility = map[string][]string{
-	"api-recon": {"auto", "pentest", "worker"},
-	// Pentest methodology library migrated from old AntiFox (tool-agnostic; uses
-	// public CLI tools via Bash). Visible to execution agents by default
-	// (worker/auto/pentest); planner/mainagent stay clean. incident-response
-	// (blue-team) and security-awareness-training are intentionally not default —
-	// installed, but the user enables them per agent on the Skills page.
-	"api-security-testing":        {"worker", "auto", "pentest"},
-	"business-logic-testing":      {"worker", "auto", "pentest"},
-	"cloud-security-audit":        {"worker", "auto", "pentest"},
-	"command-injection-testing":   {"worker", "auto", "pentest"},
-	"container-security-testing":  {"worker", "auto", "pentest"},
-	"csrf-testing":                {"worker", "auto", "pentest"},
-	"deserialization-testing":     {"worker", "auto", "pentest"},
-	"file-upload-testing":         {"worker", "auto", "pentest"},
-	"idor-testing":                {"worker", "auto", "pentest"},
-	"ldap-injection-testing":      {"worker", "auto", "pentest"},
-	"mobile-app-security-testing": {"worker", "auto", "pentest"},
-	"network-penetration-testing": {"worker", "auto", "pentest"},
-	"secure-code-review":          {"worker", "auto", "pentest"},
-	"security-automation":         {"worker", "auto", "pentest"},
-	"sql-injection-testing":       {"worker", "auto", "pentest"},
-	"ssrf-testing":                {"worker", "auto", "pentest"},
-	"vulnerability-assessment":    {"worker", "auto", "pentest"},
-	"xpath-injection-testing":     {"worker", "auto", "pentest"},
-	"xss-testing":                 {"worker", "auto", "pentest"},
-	"xxe-testing":                 {"worker", "auto", "pentest"},
-}
+// agent keys that should see it by default. The skill FILES themselves live on
+// the filesystem (SkillDir, loaded by the engine at runtime); DB only carries
+// this visibility binding.
+//
+// Autonomous engagements need the full hands-on library available to the
+// planner (so it can invoke planning-relevant guidance and recommend skills in
+// intents) and to workers (so they can load applicable guidance on demand), as
+// well as to the two interactive execution agents. Visibility is NOT invocation:
+// the Skill meta-tool lists these skills, but an agent loads a skill body only
+// when it decides the skill is relevant. Broad visibility therefore does not
+// inject every skill into every session.
+//
+// fastmcp-runtime and osv-scanner are not shipped in skills/; the seed is keyed
+// by directory name, so an installation that adds them gets the same default.
+// Skills the user installs later stay opt-in per agent on the Skills page.
+var builtinSkillVisibility = func() map[string][]string {
+	agents := []string{"planner", "worker", "auto", "pentest"}
+	names := []string{
+		"api-recon",
+		"api-security-testing",
+		"business-logic-testing",
+		"cloud-security-audit",
+		"command-injection-testing",
+		"container-security-testing",
+		"csrf-testing",
+		"deserialization-testing",
+		"fastmcp-runtime",
+		"file-upload-testing",
+		"idor-testing",
+		"incident-response",
+		"ldap-injection-testing",
+		"mcp-security-review",
+		"mobile-app-security-testing",
+		"network-penetration-testing",
+		"osv-scanner",
+		"playwright-cli",
+		"report-generation",
+		"scopesentry",
+		"secure-code-review",
+		"security-automation",
+		"security-awareness-training",
+		"sql-injection-testing",
+		"ssrf-testing",
+		"vulnerability-assessment",
+		"xpath-injection-testing",
+		"xss-testing",
+		"xxe-testing",
+	}
+	out := make(map[string][]string, len(names))
+	for _, name := range names {
+		out[name] = append([]string(nil), agents...)
+	}
+	return out
+}()
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default
 // agents. Insert-if-absent (ON CONFLICT DO NOTHING) so a user's later toggle-off is
