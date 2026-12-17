@@ -25,7 +25,8 @@ func utf8Clean(s string) string {
 	return strings.ToValidUTF8(s, "�")
 }
 
-// Node is a typed reasoning node (= old task_nodes). kind ∈ goal|intent|finding|hint.
+// Node is a typed reasoning node. Digest nodes are derived summaries; all other
+// nodes are canonical exploration/evidence records.
 type Node struct {
 	ID           int64           `json:"id"`
 	Kind         string          `json:"kind"`
@@ -240,7 +241,8 @@ ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, from, re
 	return tx.Commit()
 }
 
-// SetNodeState updates any node's state (never deletes).
+// SetNodeState updates any node's state (never deletes). The content version
+// invalidates any digest whose compression input included this node.
 func (s *ExplorationStore) SetNodeState(id int64, state string) error {
 	_, err := s.db.Exec(`UPDATE exploration_nodes SET state=$1, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3`, state, id, s.expID)
 	return err
@@ -295,7 +297,7 @@ func intentTerminalState(state string) bool {
 
 func (s *ExplorationStore) SetIntentState(id int64, state string) error {
 	// Engine lifecycle writers use CompareAndSetIntentState so stale completions
-	// cannot win races.
+	// cannot win races. Every transition invalidates affected cold digests.
 	_, err := s.db.Exec(`UPDATE exploration_nodes
 SET state=$1, delete_reason='', content_version=content_version+1, completed_at = CASE WHEN $4 THEN now() ELSE NULL END
 WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, intentTerminalState(state))
@@ -428,6 +430,33 @@ func (s *ExplorationStore) Edges(limit int) ([]Edge, error) {
 	return out, rows.Err()
 }
 
+// EdgesForNodes returns a bounded edge slice touching the requested nodes.
+// It avoids loading the whole graph when expanding a large digest.
+func (s *ExplorationStore) EdgesForNodes(nodeIDs []int64, limit int) ([]Edge, error) {
+	if len(nodeIDs) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 10000 {
+		limit = 5000
+	}
+	rows, err := s.db.Query(`SELECT src_id, rel, dst_id FROM exploration_edges
+		WHERE exploration_id=$1 AND (src_id = ANY($2) OR dst_id = ANY($2))
+		ORDER BY src_id, rel, dst_id LIMIT $3`, s.expID, nodeIDs, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Edge
+	for rows.Next() {
+		var e Edge
+		if err := rows.Scan(&e.From, &e.Rel, &e.To); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 // FindingIntents maps each finding id to the intent that produced it (the
 // intent --yields--> finding edge; report_finding links it). Findings with no
 // producing intent are absent. Precise (JOIN, no edge-scan limit).
@@ -459,6 +488,22 @@ func (s *ExplorationStore) CountFinishedIntents() (int, error) {
 	err := s.db.QueryRow(`SELECT count(*) FROM exploration_nodes
 WHERE exploration_id=$1 AND kind='intent' AND state IN ('done','blocked','exhausted')`, s.expID).Scan(&count)
 	return count, err
+}
+
+// HasActiveIntent reports whether any intent is open or running.
+func (s *ExplorationStore) HasActiveIntent() (bool, error) {
+	var active bool
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running'))`, s.expID).Scan(&active)
+	return active, err
+}
+
+// HasOpenGoal reports whether any goal still needs proof.
+func (s *ExplorationStore) HasOpenGoal() (bool, error) {
+	var open bool
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='goal' AND state='open')`, s.expID).Scan(&open)
+	return open, err
 }
 
 // FactsYielded lists fact node ids directly yielded by an intent.

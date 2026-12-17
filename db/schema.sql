@@ -128,6 +128,8 @@ CREATE TABLE IF NOT EXISTS explorations (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Per-task planner rounds drive cold-node debouncing and survive restarts.
+ALTER TABLE explorations ADD COLUMN IF NOT EXISTS round_no BIGINT NOT NULL DEFAULT 0;
 DROP TRIGGER IF EXISTS trg_exp_upd ON explorations;
 CREATE TRIGGER trg_exp_upd BEFORE UPDATE ON explorations
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -145,31 +147,45 @@ CREATE TABLE IF NOT EXISTS exploration_nodes (
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     completed_at   TIMESTAMPTZ,
     delete_reason  TEXT NOT NULL DEFAULT '',
-    CONSTRAINT ck_node_kind CHECK (kind IN ('begin','goal','intent','fact','finding','hint')),
+    CONSTRAINT ck_node_kind CHECK (kind IN ('begin','goal','intent','fact','finding','hint','digest')),
     CONSTRAINT ck_node_state CHECK (
         (kind='begin'   AND state IN ('open')) OR
         (kind='intent'  AND state IN ('open','running','paused','deleting','done','blocked','exhausted','stopped','deleted')) OR
         (kind='goal'    AND state IN ('open','met','abandoned')) OR
         (kind='fact'    AND state IN ('confirmed','dismissed','origin')) OR
         (kind='finding' AND state IN ('confirmed','dismissed')) OR
-        (kind='hint'    AND state IN ('active','consumed'))
+        (kind='hint'    AND state IN ('active','consumed')) OR
+        (kind='digest'  AND state IN ('active','superseded'))
     )
 );
+-- Content versions invalidate cached digest bodies. Cold stamps mark the first
+-- planner round in which a node became structurally cold.
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS content_version INT NOT NULL DEFAULT 0;
+ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS cold_since_round BIGINT;
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS delete_reason TEXT NOT NULL DEFAULT '';
 -- Durable execution bookkeeping for worker claims (mirrors the active intent_runs row).
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMPTZ;
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS attempt_count INT NOT NULL DEFAULT 0;
--- Existing installations predate paused/deleting/deleted intents, so widen the
--- state check in place.
+-- Existing installations predate digest nodes, so widen their checks in place.
 DO $$
 BEGIN
     IF EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conrelid='exploration_nodes'::regclass
+          AND conname='ck_node_kind'
+          AND pg_get_constraintdef(oid) NOT LIKE '%digest%'
+    ) THEN
+        ALTER TABLE exploration_nodes DROP CONSTRAINT ck_node_kind;
+        ALTER TABLE exploration_nodes ADD CONSTRAINT ck_node_kind
+            CHECK (kind IN ('begin','goal','intent','fact','finding','hint','digest'));
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid='exploration_nodes'::regclass
           AND conname='ck_node_state'
-          AND (pg_get_constraintdef(oid) NOT LIKE '%paused%'
+          AND (pg_get_constraintdef(oid) NOT LIKE '%superseded%'
+            OR pg_get_constraintdef(oid) NOT LIKE '%paused%'
             OR pg_get_constraintdef(oid) NOT LIKE '%deleted%'
             OR pg_get_constraintdef(oid) NOT LIKE '%deleting%')
     ) THEN
@@ -180,7 +196,8 @@ BEGIN
             (kind='goal'    AND state IN ('open','met','abandoned')) OR
             (kind='fact'    AND state IN ('confirmed','dismissed','origin')) OR
             (kind='finding' AND state IN ('confirmed','dismissed')) OR
-            (kind='hint'    AND state IN ('active','consumed'))
+            (kind='hint'    AND state IN ('active','consumed')) OR
+            (kind='digest'  AND state IN ('active','superseded'))
         );
     END IF;
 END $$;
@@ -224,13 +241,30 @@ CREATE TABLE IF NOT EXISTS exploration_edges (
     exploration_id BIGINT NOT NULL REFERENCES explorations(id) ON DELETE CASCADE,
     src_id         BIGINT NOT NULL REFERENCES exploration_nodes(id) ON DELETE CASCADE,
     dst_id         BIGINT NOT NULL REFERENCES exploration_nodes(id) ON DELETE CASCADE,
-    rel            TEXT NOT NULL CHECK (rel IN ('spawns','derived_from','yields','proves')),
+    rel            TEXT NOT NULL,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (exploration_id, src_id, rel, dst_id),
-    CONSTRAINT ck_edge_noself CHECK (src_id <> dst_id)
+    CONSTRAINT ck_edge_noself CHECK (src_id <> dst_id),
+    CONSTRAINT ck_edge_rel CHECK (rel IN ('spawns','derived_from','yields','proves','covers'))
 );
 CREATE INDEX IF NOT EXISTS idx_expedges_src ON exploration_edges(src_id, rel);
 CREATE INDEX IF NOT EXISTS idx_expedges_dst ON exploration_edges(dst_id, rel);
+CREATE INDEX IF NOT EXISTS idx_expedges_covers ON exploration_edges(exploration_id, dst_id, src_id) WHERE rel='covers';
+-- Older installations used an inline relation CHECK. Recreate only that CHECK,
+-- leaving the no-self-edge constraint untouched.
+DO $$
+DECLARE cname text;
+BEGIN
+    SELECT conname INTO cname FROM pg_constraint
+    WHERE conrelid='exploration_edges'::regclass AND contype='c'
+      AND pg_get_constraintdef(oid) LIKE '%rel%'
+      AND pg_get_constraintdef(oid) NOT LIKE '%covers%';
+    IF cname IS NOT NULL THEN
+        EXECUTE 'ALTER TABLE exploration_edges DROP CONSTRAINT '||quote_ident(cname);
+        ALTER TABLE exploration_edges ADD CONSTRAINT ck_edge_rel
+            CHECK (rel IN ('spawns','derived_from','yields','proves','covers'));
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS exploration_anchors (
     node_id   BIGINT NOT NULL REFERENCES exploration_nodes(id) ON DELETE CASCADE,
@@ -391,6 +425,8 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS egress TEXT NOT NULL DEFAULT '';
 -- Optional planner heartbeat. Zero disables timer-driven planning; edge-triggered
 -- planning remains active. Positive values are normalized by the DB setter.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 0;
+-- When true, idle planner rounds dispatch gap intents until scope/domain coverage is complete.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_required BOOLEAN NOT NULL DEFAULT false;
 -- Truthful task lifecycle bookkeeping. run_token fences late writers from old runs.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ;
@@ -418,6 +454,31 @@ CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)          WHERE dele
 DROP TRIGGER IF EXISTS trg_tasks_upd ON tasks;
 CREATE TRIGGER trg_tasks_upd BEFORE UPDATE ON tasks
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- Durable per-task scope. Explicitly inserted assets create conservative auto
+-- rows; add_task_scope creates agent rows. These rows are the coverage denominator.
+CREATE TABLE IF NOT EXISTS task_scope (
+    id          BIGSERIAL PRIMARY KEY,
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL CHECK (kind IN ('company','root_domain','subdomain','ip','cidr','icp','keyword')),
+    company_id  BIGINT REFERENCES companies(id) ON DELETE CASCADE,
+    domain      TEXT,
+    net         CIDR,
+    value       TEXT,
+    source      TEXT NOT NULL DEFAULT 'auto' CHECK (source IN ('auto','agent','manual')),
+    reason      TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_scope ON task_scope(
+    task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''));
+CREATE INDEX IF NOT EXISTS idx_task_scope_domain ON task_scope(domain) WHERE kind IN ('root_domain','subdomain');
+CREATE INDEX IF NOT EXISTS idx_task_scope_net ON task_scope USING GIST(net inet_ops) WHERE kind IN ('ip','cidr');
+CREATE INDEX IF NOT EXISTS idx_task_scope_company ON task_scope(company_id) WHERE kind = 'company';
+-- false: the task's assets.task_ids linkage still has to be copied into
+-- task_scope. Tasks that exist when the column is added get false; tasks
+-- created afterwards record their scope as it is authorized and start true.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS scope_carried BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE tasks ALTER COLUMN scope_carried SET DEFAULT true;
 
 -- =====================================================================
 -- E. agents / prompt templates / variable catalog
@@ -585,6 +646,7 @@ CREATE TABLE IF NOT EXISTS tools (
     deferred    BOOLEAN NOT NULL DEFAULT false,
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE tools ADD COLUMN IF NOT EXISTS user_modified BOOLEAN NOT NULL DEFAULT false;
 DROP TRIGGER IF EXISTS trg_tools_upd ON tools;
 CREATE TRIGGER trg_tools_upd BEFORE UPDATE ON tools
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1088,6 +1150,38 @@ CREATE TABLE IF NOT EXISTS sec_regression_gates (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_sec_regression_gates_created ON sec_regression_gates(id DESC);
+
+CREATE TABLE IF NOT EXISTS asset_intercept_rules (
+    id         BIGSERIAL PRIMARY KEY,
+    enabled    BOOLEAN NOT NULL DEFAULT true,
+    kind       TEXT NOT NULL CHECK (kind IN ('exact_domain','exact_ip','exact_url','fuzzy_domain','fuzzy_ip','fuzzy_url','cidr')),
+    pattern    TEXT NOT NULL,
+    note       TEXT NOT NULL DEFAULT '',
+    builtin    BOOLEAN NOT NULL DEFAULT false,
+    expires_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+DROP TRIGGER IF EXISTS trg_asset_intercept_rules_upd ON asset_intercept_rules;
+CREATE TRIGGER trg_asset_intercept_rules_upd BEFORE UPDATE ON asset_intercept_rules
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS task_intercept_rules (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    enabled    BOOLEAN NOT NULL DEFAULT true,
+    action     TEXT NOT NULL DEFAULT 'block' CHECK (action IN ('allow','block')),
+    kind       TEXT NOT NULL CHECK (kind IN ('exact_domain','exact_ip','exact_url','fuzzy_domain','fuzzy_ip','fuzzy_url','cidr')),
+    pattern    TEXT NOT NULL,
+    note       TEXT NOT NULL DEFAULT '',
+    expires_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_task_intercept_rules_task ON task_intercept_rules(task_id, action, id);
+DROP TRIGGER IF EXISTS trg_task_intercept_rules_upd ON task_intercept_rules;
+CREATE TRIGGER trg_task_intercept_rules_upd BEFORE UPDATE ON task_intercept_rules
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 -- =====================================================================
 -- T. Append-only behavior timeline

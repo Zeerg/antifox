@@ -477,6 +477,19 @@ func (s *AssetStore) CountDSL(dsl, typ string) (int, error) {
 // QueryDSL executes a DSL query string against the asset store.
 // typ is an optional asset type filter applied independently of the DSL expression.
 func (s *AssetStore) QueryDSL(dsl, typ string, limit, offset int) ([]*Asset, error) {
+	return s.queryDSL(dsl, typ, limit, offset, 0)
+}
+
+// QueryDSLInScope constrains every DSL branch to assets associated with taskID.
+// A caller-supplied task_id filter cannot widen or replace this boundary.
+func (s *AssetStore) QueryDSLInScope(taskID int64, dsl, typ string, limit, offset int) ([]*Asset, error) {
+	if taskID <= 0 {
+		return nil, fmt.Errorf("task scope id must be positive")
+	}
+	return s.queryDSL(dsl, typ, limit, offset, taskID)
+}
+
+func (s *AssetStore) queryDSL(dsl, typ string, limit, offset int, taskID int64) ([]*Asset, error) {
 	if limit <= 0 {
 		limit = 50
 	}
@@ -491,6 +504,10 @@ func (s *AssetStore) QueryDSL(dsl, typ string, limit, offset int) ([]*Asset, err
 	if typ != "" {
 		args = append(args, typ)
 		where += fmt.Sprintf(" AND type = $%d", len(args))
+	}
+	if taskID > 0 {
+		args = append(args, taskID)
+		where += " AND " + taskAssetScopeCondition(len(args))
 	}
 	args = append(args, limit, offset)
 	q := assetSelectCols + " WHERE " + where +

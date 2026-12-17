@@ -391,6 +391,12 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
+	if req.TaskID > 0 {
+		if status, err := s.prepareImportScope(req.TaskID); err != nil {
+			writeErr(w, status, err.Error())
+			return
+		}
+	}
 
 	type result struct {
 		Index int    `json:"index"`
@@ -442,5 +448,28 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 		}
 		results = append(results, result{Index: i, ID: id, Type: a.Type})
 	}
-	writeJSON(w, 200, map[string]any{"results": results, "errors": errs})
+	out := map[string]any{"results": results, "errors": errs}
+	if req.TaskID > 0 && len(results) > 0 {
+		ids := make([]int64, len(results))
+		for i, res := range results {
+			ids[i] = res.ID
+		}
+		outside, err := s.recordImportScope(req.TaskID, ids)
+		if err != nil {
+			out["scope_error"] = err.Error()
+			writeJSON(w, http.StatusInternalServerError, out)
+			return
+		}
+		var pending []int
+		for _, res := range results {
+			if outside[res.ID] {
+				pending = append(pending, res.Index)
+			}
+		}
+		if len(pending) > 0 {
+			out["scope_pending"] = pending
+			out["scope_message"] = "the task already has an authorized scope; widen it through POST /api/tasks/{id}/scope"
+		}
+	}
+	writeJSON(w, 200, out)
 }

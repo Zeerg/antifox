@@ -113,9 +113,30 @@ func copiesCapturedTraffic(method, fullPath string) bool {
 	return strings.HasPrefix(p, "/findings/") && strings.HasSuffix(p, "/traffic")
 }
 
-// permissionForRequest returns the module permission a request needs; "" means unmapped (allowed through).
+// authorizationPerm maps routes that live under /tasks or /assets but decide
+// what agents may touch: a task's authorized scope, its allow/block rules and
+// the global asset blocklist. Changing them is an approval like any other
+// intercept rule, so it needs intercept:write rather than task:write or
+// asset:write. Reading the scope stays with task:read.
+func authorizationPerm(method, p string) string {
+	parts := strings.Split(strings.Trim(p, "/"), "/")
+	switch {
+	case len(parts) >= 3 && len(parts) <= 4 && parts[0] == "assets" && parts[1] == "intercept" && parts[2] == "rules":
+		return crudPerm(method, "intercept")
+	case len(parts) >= 3 && len(parts) <= 4 && parts[0] == "tasks" && parts[2] == "intercept-rules":
+		return crudPerm(method, "intercept")
+	case len(parts) == 3 && parts[0] == "tasks" && parts[2] == "scope" && method != http.MethodGet && method != http.MethodHead:
+		return "intercept:write"
+	}
+	return ""
+}
+
+// permissionForRequest returns the permission a request needs; "" means unmapped (allowed through).
 func permissionForRequest(method, fullPath string) string {
 	p := strings.TrimPrefix(fullPath, "/api")
+	if perm := authorizationPerm(method, p); perm != "" {
+		return perm
+	}
 	switch {
 	case p == "/rbac/me":
 		return "auth:self"

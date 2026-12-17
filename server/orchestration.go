@@ -301,9 +301,13 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 					_ = s.m.PG().SetParentRef(id, a.ParentRef)
 				}
 			}
-			s.seed(t, a.Description+" "+a.Goal) // seed initial assets for the event-driven loop
-			s.createGoals(s.ctx, t, nil)        // goal decomposition (LLM; rules fallback)
-			s.engine.Run(s.ctx, t)              // start this task's exploration engine
+			// seed initial assets for the event-driven loop
+			if err := s.seed(t, a.Description+" "+a.Goal); err != nil {
+				s.failSeededTask(t, err)
+				return actool.Errorf(fmt.Sprintf("task %s was not started: %v", t.ID, err)), nil
+			}
+			s.createGoals(s.ctx, t, nil) // goal decomposition (LLM; rules fallback)
+			s.engine.Run(s.ctx, t)       // start this task's exploration engine
 			return actool.Text(fmt.Sprintf("task created: %s", t.ID)), nil
 		})
 }
@@ -400,6 +404,7 @@ func (s *Server) seedOrchestrationTools() {
 		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, autoAgents)
 	}
 	s.refreshBuiltinToolSchemas()
+	s.refreshToolContractSchemas()
 	s.refreshReportFindingSchema() // the new reproduction structured-param must reach old DBs, else agents can't see it
 	s.seedAutoDefaultBindings()
 	s.seedPlannerDefaultBindings()
@@ -415,9 +420,11 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedAgentPrompt("worker", "prompt_reproduction_recipe_v1", "report_finding fills a structured reproduction (recorded inline, requests verbatim-real)")
 	s.reseedAgentPrompt("pentest", "prompt_reproduction_recipe_pentest_v1", "report_finding fills a structured reproduction")
 	s.reseedAgentPrompt("mainagent", "prompt_reproduction_recipe_mainagent_v1", "report_finding fills a structured reproduction")
-	// Reliability prompts: state-aware continuation of interrupted intents and a
-	// hard floor against an idle frontier.
+	// Reliability prompts: explicit domain-labelled negatives, state-aware
+	// continuation of interrupted intents, and a hard floor against an idle frontier.
 	s.reseedAgentPrompt("planner", "prompt_antistall_planner_v1", "anti-stall floor plus state-aware exhausted/blocked continuation")
+	s.reseedAgentPrompt("worker", "prompt_domains_worker_v1", "adjacent problem-domain self-check and domain-labelled negative facts")
+	s.reseedAgentPrompt("pentest", "prompt_domains_pentest_v1", "problem-domain pass and explicit negative-result recording")
 	s.migrateSeedTextToEnglish()
 	s.bumpWorkerRunSecondsTo1200() // worker per-round wall-clock 600→1200s (default value only when not user-customized; ref AntiFox 0.3.3)
 	// Note: pentest's default tool bindings need no migration — BuiltinToolSeeds
@@ -458,6 +465,40 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
 	log.Printf("[tools] refreshed orchestration/platform tool schemas to code defaults (one-time)")
+}
+
+// refreshToolContractSchemas propagates tool contract changes (coverage
+// domains, decoded body search, paged blobs, scope tools) to existing installs.
+// SeedTool only inserts; without this one-time refresh the model would keep
+// seeing the old schemas even though the handlers already support the new
+// parameters.
+func (s *Server) refreshToolContractSchemas() {
+	const flag = "tool_schema_refresh_v6"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	ok := true
+	refresh := func(name, desc string, schema map[string]any) {
+		raw, _ := json.Marshal(schema)
+		if err := s.m.pg.RefreshToolDefaults(name, desc, raw); err != nil {
+			ok = false
+			log.Printf("[tools] refresh %s schema failed: %v", name, err)
+		}
+	}
+	for _, sd := range agent.BuiltinToolSeeds() {
+		refresh(sd.Key, sd.Desc, sd.Schema)
+	}
+	for _, t := range traffic.SeedToolMetas() {
+		refresh(t.Name(), t.Description(), t.InputSchema())
+	}
+	for _, t := range append(s.orchestrationTools(), s.platformTools()...) {
+		refresh(t.Name(), t.Description(), t.InputSchema())
+	}
+	if !ok {
+		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+	log.Printf("[tools] refreshed tool contract schemas to code defaults (one-time)")
 }
 
 // seedAutoReportFindingBinding adds "auto" to report_finding's binding ONCE so

@@ -8,6 +8,7 @@ const (
 	KindFact    = "fact"    // a worker's exploration result/conclusion (incl. negative results), tied to its intent
 	KindFinding = "finding" // a confirmed vulnerability (report_finding), distinct from a fact
 	KindHint    = "hint"
+	KindDigest  = "digest" // reversible summary of cold intent/fact nodes; members remain canonical
 )
 
 // StateOrigin marks the task root fact (KindFact) seeded at task creation — the
@@ -16,10 +17,16 @@ const (
 // facts use state 'confirmed', so this never collides.
 const StateOrigin = "origin"
 
+const (
+	StateDigestActive     = "active"
+	StateDigestSuperseded = "superseded"
+)
+
 // Exploration edge relations (exploration_edges.rel).
 const (
 	RelSpawns      = "spawns"
 	RelDerivedFrom = "derived_from"
 	RelYields      = "yields"
 	RelProves      = "proves"
+	RelCovers      = "covers" // derived digest-to-member view; never causal lineage
 )
