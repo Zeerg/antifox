@@ -53,6 +53,7 @@ export function ResetDataDialog({ open, onOpenChange, status, busy, onConfirm }:
       label: t("settings.resetData.deleted.notificationEvents"),
       count: (counts?.notification_events ?? 0) + (counts?.notification_deliveries ?? 0),
     },
+    { label: t("settings.resetData.deleted.mcpStats"), count: (counts?.mcp_stats ?? 0) + (counts?.skill_stats ?? 0) },
     { label: t("settings.resetData.deleted.labRuns"), count: counts?.sec_lab_runs },
     { label: t("settings.resetData.deleted.knowledge") },
     { label: t("settings.resetData.deleted.traffic") },

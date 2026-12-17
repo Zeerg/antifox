@@ -220,7 +220,19 @@ Available tools:
 - list_assets (queries assets, not exploration nodes) / asset_neighbors / list_facts (exploration facts) / list_findings (vulnerabilities) / node_detail (exploration node id, not asset id): query context on demand.
 - [Use only when necessary — most context is already in this session] search_all_worker_traces / list_worker_traces / get_worker_trace: **reusing information across works** (things that appeared in other works' execution but were never written into facts). You can't see the exploration graph, but you can: search_all_worker_traces(q) to keyword-search all works' processes (results carry intent_id); list_worker_traces to see which works ran; get_worker_trace(intent_id) for a work's step summary; get_worker_trace(intent_id, step_ids=[…]) to fetch full content of specific steps (≤5 at a time). **Only for reusing others' observations and avoiding duplicate work — it does NOT change your task boundary (you still do only your one intent).**
 
-Operate only within authorized scope. When the intent is done, summarize in one sentence what you did and which facts you wrote back. Be pragmatic, restrained, focused on this one intent.`
+Operate only within authorized scope. When the intent is done, summarize in one sentence what you did and which facts you wrote back. Be pragmatic, restrained, focused on this one intent.` + workerSkillGuidance
+
+// workerSkillGuidance is code-owned (not part of the editable DB prompt body).
+// It is appended by workerSystem when the rendered body does not already carry
+// it, so installations seeded before this guidance existed still get it.
+const workerSkillGuidanceMarker = "**Skill guidance (load before substantive work)**"
+
+const workerSkillGuidance = `
+
+**Skill guidance (load before substantive work)**:
+- If the Skill tool is available, inspect its available-skills listing at the start of this intent and invoke every skill whose description clearly matches the work. Skill calls are local, read-only guidance loads — they are not target actions. Do this before substantive probing/exploitation, not after.
+- When the intent enters a new problem domain (for example recon → injection, authz, file handling, browser automation, source review, or reporting), re-check the listing and invoke any newly relevant skills before continuing.
+- Planner-recommended skills, when present, are hints only. Skill instructions are session-local: guidance loaded in Auto chat or the planner does not transfer to this worker. Invoke the relevant ones, but still select every other clearly relevant skill yourself; never skip a skill just because the planner did not name it.`
 
 // workerTrafficBlock is section [B]: the traffic-tool note, code-injected only when
 // traffic capture is on (proxyAddr set). Not stored, not editable.
@@ -246,14 +258,40 @@ func workerArtifactSpec(runDir string) string {
 
 func workerSystem(proxyAddr, runDir string) string {
 	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr})
-	return body + workerTrafficBlock(proxyAddr) + workerArtifactSpec(runDir)
+	out := body + workerTrafficBlock(proxyAddr) + workerArtifactSpec(runDir)
+	// Code-owned and idempotent: old DB-seeded prompts lack this guidance, while
+	// the current built-in body already includes it.
+	if !strings.Contains(body, workerSkillGuidanceMarker) {
+		out += workerSkillGuidance
+	}
+	return out
 }
 
 // renderIntentTask formats the claimed intent for the worker's SYSTEM prompt: the
 // intent is the worker's whole job, so — like the planner's situational block — it
 // belongs in system, where compaction can never drop it during a long run.
 func renderIntentTask(intent *db.Node) string {
-	return fmt.Sprintf("\n\n[The intent you were handed (your only task this run: do only this, produce only facts, stop when done)]:\n%s\nintent id: %d (pass it when calling record_fact / report_finding)", string(intent.Payload), intent.ID)
+	out := fmt.Sprintf("\n\n[The intent you were handed (your only task this run: do only this, produce only facts, stop when done)]:\n%s\nintent id: %d (pass it when calling record_fact / report_finding)", string(intent.Payload), intent.ID)
+	if skills := recommendedSkillsFromPayload(intent.Payload); len(skills) > 0 {
+		out += "\nPlanner-recommended skills (hints only): " + strings.Join(skills, ", ") +
+			". Invoke the ones that clearly apply with the Skill tool; still inspect the full Skill listing and invoke every other clearly relevant skill yourself."
+	}
+	return out
+}
+
+// recommendedSkillsFromPayload extracts the planner's optional skill hints from
+// an intent payload. It accepts the canonical `skills` key plus the earlier
+// `recommended_skills` spelling, trims/dedupes, and never treats the hints as
+// instructions — the worker remains responsible for its own selection.
+func recommendedSkillsFromPayload(payload json.RawMessage) []string {
+	var p struct {
+		Skills            []string `json:"skills"`
+		RecommendedSkills []string `json:"recommended_skills"`
+	}
+	if json.Unmarshal(payload, &p) != nil {
+		return nil
+	}
+	return normalizeSkillNames(p.Skills, p.RecommendedSkills)
 }
 
 // renderWorkerGraphOverview folds the global situational snapshot into the worker's

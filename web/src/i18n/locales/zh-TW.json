@@ -1307,6 +1307,7 @@
         "llmUsage": "LLM 用量與原始擷取",
         "policyDecisions": "執行期政策決策記錄",
         "notificationEvents": "通知事件與投遞記錄",
+        "mcpStats": "MCP/技能使用計數",
         "labRuns": "安全實驗室驗證記錄",
         "securityEvents": "安全行為遙測"
       },

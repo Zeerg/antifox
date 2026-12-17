@@ -32,25 +32,8 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 
 		// --- skills: load visible skills into reg (used for the Skill meta-tool
 		// and to know which MCP servers are skill-gated). ---
-		var reg *skill.Registry
-		if names, _ := pg.AgentSkillNames(a.ID); len(names) > 0 {
-			nameSet := make(map[string]bool, len(names))
-			for _, n := range names {
-				nameSet[n] = true
-			}
-			if allReg, err := skill.LoadDir(skillDir); err == nil && allReg != nil {
-				reg = skill.NewRegistry()
-				for _, s := range allReg.List() {
-					// match by directory name (Base of Dir), not by skill display Name
-					if s.Dir != "" && nameSet[filepath.Base(s.Dir)] {
-						reg.Add(s)
-					}
-				}
-				if len(reg.List()) == 0 {
-					reg = nil
-				}
-			}
-		}
+		names, _ := pg.AgentSkillNames(a.ID)
+		reg := loadVisibleSkillRegistry(skillDir, names)
 		// A server named by any visible skill's `mcps:` is skill-gated: its tools
 		// are deferred + locked (not in the global block) until that skill loads.
 		gated := map[string]bool{}
@@ -125,24 +108,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		// Skill meta-tool: on load, unlock the skill's MCPs and reveal their names
 		// (the ones not already in the global block).
 		if reg != nil {
-			reg.OnInvoke = func(s skill.Skill) string {
-				// reuse observability: bump this skill's call counter for this agent.
-				skillKey := s.Name
-				if s.Dir != "" {
-					skillKey = filepath.Base(s.Dir)
-				}
-				pg.RecordSkillInvocation(skillKey, a.Key)
-				unlockSkill(s.Name)
-				var reveal []string
-				for _, srv := range s.MCPs {
-					for _, n := range serverTools[srv] {
-						if !globalSet[n] {
-							reveal = append(reveal, n)
-						}
-					}
-				}
-				return actool.RenderDeferredToolsBlock(reveal)
-			}
+			wireSkillOnInvoke(pg, a.Key, reg, unlockSkill, serverTools, globalSet)
 			extra = append(extra, reg.Tool())
 		}
 
@@ -178,6 +144,67 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 			UnlockSkill: unlockSkill,
 		}
 		return extra, def, cleanup
+	}
+}
+
+// loadVisibleSkillRegistry loads the filesystem skills whose DIRECTORY names
+// are visible to an agent. Directory names are the visibility keys; a skill's
+// display Name is only what the model passes to the Skill tool. Returns nil when
+// the agent has no visible skills or the directory cannot be read.
+func loadVisibleSkillRegistry(skillDir string, visibleNames []string) *skill.Registry {
+	if len(visibleNames) == 0 {
+		return nil
+	}
+	nameSet := make(map[string]bool, len(visibleNames))
+	for _, n := range visibleNames {
+		nameSet[n] = true
+	}
+	allReg, err := skill.LoadDir(skillDir)
+	if err != nil || allReg == nil {
+		return nil
+	}
+	reg := skill.NewRegistry()
+	for _, s := range allReg.List() {
+		// match by directory name (Base of Dir), not by skill display Name
+		if s.Dir != "" && nameSet[filepath.Base(s.Dir)] {
+			reg.Add(s)
+		}
+	}
+	if len(reg.List()) == 0 {
+		return nil
+	}
+	return reg
+}
+
+// wireSkillOnInvoke installs the host side effects of loading a skill: bump the
+// per-(skill,agent) usage counter, unlock the skill's declared MCP tools in this
+// session, and return a transient deferred-tools block naming any newly revealed
+// tools. It is shared by every agent's Skill meta-tool; pg may be nil in tests.
+func wireSkillOnInvoke(pg *db.DB, agentKey string, reg *skill.Registry, unlockSkill func(string), serverTools map[string][]string, globalSet map[string]bool) {
+	if reg == nil {
+		return
+	}
+	reg.OnInvoke = func(s skill.Skill) string {
+		// reuse observability: bump this skill's call counter for this agent.
+		skillKey := s.Name
+		if s.Dir != "" {
+			skillKey = filepath.Base(s.Dir)
+		}
+		if pg != nil {
+			pg.RecordSkillInvocation(skillKey, agentKey)
+		}
+		if unlockSkill != nil {
+			unlockSkill(s.Name)
+		}
+		var reveal []string
+		for _, srv := range s.MCPs {
+			for _, n := range serverTools[srv] {
+				if !globalSet[n] {
+					reveal = append(reveal, n)
+				}
+			}
+		}
+		return actool.RenderDeferredToolsBlock(reveal)
 	}
 }
 

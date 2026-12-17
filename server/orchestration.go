@@ -436,6 +436,9 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedAgentPrompt("planner", "prompt_evidence_gated_completion_planner_v1", "evidence-gated goal conclusions, negative review, proof budgets and deliverable completion")
 	s.reseedAgentPrompt("worker", "prompt_evidence_gated_completion_worker_v1", "deliverable snapshot declaration guidance")
 	s.seedEvidenceGatedCompletionTools()
+	// add_intent's skills parameter must reach already-seeded DBs once. The
+	// skill guidance itself is appended at render time, so prompts need no reseed.
+	s.refreshBuiltinToolsOnce("tool_schema_refresh_add_intent_skills_v1", "add_intent")
 	s.migrateSeedTextToEnglish()
 	s.bumpWorkerRunSecondsTo1200() // worker per-round wall-clock 600→1200s (default value only when not user-customized; ref AntiFox 0.3.3)
 	// Note: pentest's default tool bindings need no migration — BuiltinToolSeeds
@@ -644,6 +647,30 @@ func (s *Server) reseedAgentPrompt(key, flag, note string) {
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
 	log.Printf("[%s] prompt updated (%s)", key, note)
+}
+
+// refreshBuiltinToolsOnce pushes the code-default description and schema of the
+// named built-in tools to existing installs once. Tools a user edited are left
+// alone (RefreshToolDefaults skips user_modified rows).
+func (s *Server) refreshBuiltinToolsOnce(flag string, keys ...string) {
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	want := map[string]bool{}
+	for _, k := range keys {
+		want[k] = true
+	}
+	for _, sd := range agent.BuiltinToolSeeds() {
+		if !want[sd.Key] {
+			continue
+		}
+		schema, _ := json.Marshal(sd.Schema)
+		if err := s.m.pg.RefreshToolDefaults(sd.Key, sd.Desc, schema); err != nil {
+			log.Printf("[tools] refresh %s failed: %v", sd.Key, err)
+			return
+		}
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
 }
 
 // seedEvidenceGatedCompletionTools backfills the evidence-gated completion tools
